@@ -4,6 +4,18 @@ const CHUNK_SIZE = 32;
 const CAM_HEIGHT = 13.5;
 const FOV = 70;
 
+// IMPORTANT : une caméra qui regarde *exactement* à la verticale (lookDirection
+// [0, -1, 0]) n'a pas de "haut" défini. Le moteur se rabat alors sur le regard
+// du joueur pour orienter l'image -> la vue tourne dès qu'on change la caméra
+// ou qu'on bouge la souris. api.setCameraDirection ne corrige rien : d'après la
+// doc, cette fonction change la direction dans laquelle *le joueur* regarde,
+// pas l'orientation de la caméra.
+// Solution : incliner très légèrement la caméra vers -z (elle regarde vers +z).
+// L'orientation est alors fixe dans le monde : le nord reste toujours en haut.
+// Augmente CAM_TILT (ex. 3) pour une vue un peu plus "isométrique" si besoin.
+const CAM_TILT = 1.0;
+const CAM_Z_OFFSET = -CAM_TILT;
+
 // --- Salle dans chaque chunk (coordonnées locales 0-31) ---
 // x,z: [25,9] à [6,22] = la salle, le reste = couloirs.
 // Donc : x entre 6 et 25, z entre 9 et 22 (dans le chunk du joueur).
@@ -40,17 +52,17 @@ function getChunkCoords(pos) {
 // Mode salle : caméra fixe centrée sur la salle du chunk donné.
 // X/Z ne bougent pas tant que le joueur reste dans la salle,
 // seule la hauteur suit le joueur (y + CAM_HEIGHT).
+// Légèrement reculée en z pour que l'orientation (le "haut" de l'image)
+// soit définie par le monde et non par le regard du joueur.
 function applyRoomCamera(playerId, chunkX, chunkZ, playerY, blendMs) {
     const camX = chunkX * CHUNK_SIZE + ROOM_CENTER_X;
     const camZ = chunkZ * CHUNK_SIZE + ROOM_CENTER_Z;
 
-    api.setCameraDirection(playerId, [0, 0, 1]);
-
     api.setClientOption(playerId, "gameCamera", {
         mode: "fixed",
         playerFacing: "cursor",
-        position: [camX, playerY + CAM_HEIGHT, camZ],
-        lookDirection: [0, -1, 0],
+        position: [camX, playerY + CAM_HEIGHT, camZ + CAM_Z_OFFSET],
+        lookAt: [camX, playerY, camZ],
         fov: FOV,
         blendInMs: blendMs
     });
@@ -62,13 +74,14 @@ function applyRoomCamera(playerId, chunkX, chunkZ, playerY, blendMs) {
 
 // Mode couloir : suivi natif du joueur (doc Bloxd "follow").
 // Le client déplace la caméra tout seul, aucun tick nécessaire.
-// offset [0, CAM_HEIGHT, 0] = juste au-dessus du joueur, vue du haut.
+// offset [0, CAM_HEIGHT, CAM_Z_OFFSET] = juste au-dessus du joueur et un peu
+// derrière : la caméra regarde le joueur (donc vers le bas) avec une
+// orientation fixe dans le monde, sans jamais passer par la verticale exacte.
 function applyFollowCamera(playerId, blendMs) {
     api.setClientOption(playerId, "gameCamera", {
         mode: "follow",
         playerFacing: "cursor",
-        offset: [0, CAM_HEIGHT, 0],
-        lookDirection: [0, -1, 0],
+        offset: [0, CAM_HEIGHT, CAM_Z_OFFSET],
         fov: FOV,
         blendInMs: blendMs
     });
