@@ -1,4 +1,25 @@
+/*
+ * roomfall — code du monde
+ *
+ * Deux systèmes, un seul `onTick` :
+ *
+ *   1. la caméra (§ CAMÉRA)        — vue du haut, fixe dans les salles,
+ *                                    en suivi dans les couloirs ;
+ *   2. la génération (§ CHUNKS)    — copie de chunks modèles autour des joueurs,
+ *                                    en un seul appel `api.copyChunk` par chunk.
+ *
+ * La génération reprend le moteur de Dungeon-Break
+ * (https://github.com/Souls-equal/Dungeon-Break, src/dungeon/) réduit à un seul
+ * type de chunk : un modèle est un chunk Bloxd complet de 32×32×32, construit à
+ * la main dans le monde et référencé par sa coordonnée de chunk. Le générateur
+ * ne lit jamais ses blocs : il le copie.
+ */
+
 const CHUNK_SIZE = 32;
+
+// ===========================================================================
+// CAMÉRA
+// ===========================================================================
 
 // --- Vue du haut ---
 const CAM_HEIGHT = 13.5;
@@ -128,29 +149,582 @@ function updateChunkCamera(playerId, x, y, z) {
 function updateAllCameras() {
     for (const playerId in camEnabled) {
         if (!camEnabled[playerId]) continue;
-        const [x, y, z] = api.getPosition(playerId);
-        updateChunkCamera(playerId, x, y, z);
+        const pos = playerPosition(playerId);
+        if (!pos) continue;
+        updateChunkCamera(playerId, pos[0], pos[1], pos[2]);
     }
 }
+
+// ===========================================================================
+// CHUNKS — génération autour des joueurs, par copie de chunks modèles
+// ===========================================================================
+//
+// Une salle = un chunk Bloxd de 32×32×32, obtenu en UN appel :
+//
+//     api.copyChunk([srcX, srcY, srcZ], [destX, destY, destZ]);
+//
+// Trois faits du moteur gouvernent tout ce qui suit (constatés en jeu) :
+//
+//   1. `copyChunk` fait tout le travail : une copie tient dans un tick, et un
+//      chunk entier coûte un seul appel, pas 32 768.
+//   2. « Does nothing if the source chunk is not loaded. » Une copie depuis un
+//      chunk non chargé n'est pas une erreur : c'est un silence. On lit donc
+//      la source avant de copier.
+//   3. Un `getBlock` dans un chunk que le serveur n'a pas envoyé *est* la
+//      demande d'envoi, et le chunk répond deux ticks plus tard. C'est ce qui
+//      remplace toute attente, toute minuterie et toute boucle de reprise.
+//
+// Rien n'est jamais écrit dans un chunk : le générateur ne fait que copier et
+// lire. Une salle est là, ou elle n'est pas là — aucun état intermédiaire.
+
+// --- Les modèles ---
+// Coordonnées de CHUNK, pas de blocs : [-17, 0, 2] est le chunk qui commence au
+// bloc x = -544, z = 64. Un pas de 1 sur x vaut 32 blocs.
+//
+// Un seul type de chunk pour l'instant. Pour en ajouter un, on ajoute une ligne :
+// le tirage ci-dessous (hash stable de la position du chunk) choisira parmi eux,
+// et re-tirer ne cassera rien, un chunk gardant toujours le même modèle.
+const TEMPLATE_CHUNKS = [
+    [-17, 0, 2],
+];
+
+// Étage où les salles sont copiées, en chunks. `[x, y, z]` des modèles n'a pas
+// besoin d'être à la même hauteur : seule la colonne du bloc de sol est lue.
+const DEST_CHUNK_Y = 0;
+
+// --- Réglages de la file ---
+// Chunks générés autour de chaque joueur : 1 = 3×3 = 9 chunks (96 blocs de
+// large), 2 = 5×5 = 25 chunks. Le joueur est au milieu d'un anneau complet, donc
+// le bord de la zone construite n'est jamais dans le champ de la caméra.
+const VIEW_CHUNKS = 2;
+
+// Ticks entre deux scans de l'entourage. Un joueur se déplace d'un bloc par
+// tick au plus : scanner à chaque tick ne trouverait rien de plus.
+const SCAN_TICKS = 4;
+
+// Ticks entre la lecture d'un chunk lointain et le moment où il accepte une
+// copie. Mesuré : deux ticks. Compté depuis la lecture que fait la sonde.
+const CHUNK_LOAD_TICKS = 2;
+
+// Copies par tick. Une copie est un appel mais écrit 32 768 blocs côté serveur :
+// jamais deux.
+const COPIES_PER_TICK = 1;
+
+// Chunks examinés par scan, et taille maximale de la file. Bornés pour qu'un
+// scan ne devienne jamais un tick interminable quand un joueur arrive dans une
+// zone vide.
+const MAX_PLANNED_PER_SCAN = 12;
+const MAX_QUEUED = 96;
+
+// Lectures d'un modèle avant de le désactiver pour la session. Pas une seule :
+// une lecture est aussi la demande d'envoi du chunk, qui prend deux ticks. Pas
+// l'infini non plus : un modèle vraiment absent ne doit pas coûter une lecture
+// à chaque copie, pour toujours.
+const TEMPLATE_READ_ATTEMPTS = 4;
+
+// --- Sécurité anti-chute ---
+// Un joueur qui marche dans un chunk pas encore copié tombe dans le vide. Dès
+// que son propre chunk est prêt et qu'il passe sous le sol, il est remis dans
+// la salle. La marge laisse le temps à une copie normale de se poser.
+const FALL_GUARD = true;
+const FALL_MARGIN = 10;
+const LANDING_ABOVE_FLOOR = 2.5;
+const FALL_WARNING_COOLDOWN = 200; // ticks
+
+// Cellule du centre d'une salle, en local : le milieu du chunk, qui est aussi
+// le centre de la salle (6..25, 9..22) et la cellule que sonde le générateur.
+const PROBE_LOCAL_X = 16;
+const PROBE_LOCAL_Z = 16;
+
+/** Une lecture de bloc qui ne jette jamais : `null` = chunk pas envoyé. */
+function readBlock(x, y, z) {
+    try {
+        const name = api.getBlock(x, y, z);
+        return typeof name === "string" ? name : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+/** La position d'un joueur, ou `null` s'il n'est pas lisible (déconnecté, etc.). */
+function playerPosition(playerId) {
+    try {
+        const pos = api.getPosition(playerId);
+        if (!pos || !Array.isArray(pos) || pos.length !== 3) return null;
+        if (pos.some((value) => typeof value !== "number" || !Number.isFinite(value))) return null;
+        return pos;
+    } catch (_) {
+        return null;
+    }
+}
+
+function playerIds() {
+    try {
+        if (typeof api.getPlayerIds !== "function") return [];
+        const ids = api.getPlayerIds();
+        return Array.isArray(ids) ? ids : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function chunkKey(chunkX, chunkZ) {
+    return `${chunkX}|${chunkZ}`;
+}
+
+/** Hash stable et bien mélangé : mêmes entrées, même nombre, toujours. */
+function hashOf(chunkX, chunkZ) {
+    let hash = 2166136261;
+    const source = `${chunkX}|${chunkZ}`;
+    for (let index = 0; index < source.length; index += 1) {
+        hash ^= source.charCodeAt(index);
+        hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    hash ^= hash >>> 15;
+    hash = Math.imul(hash, 2246822507) >>> 0;
+    hash ^= hash >>> 13;
+    return hash >>> 0;
+}
+
+// Les modèles, lus une fois. `src` est le coin du chunk du modèle, en blocs :
+// `copyChunk` accepte n'importe quelle cellule du chunk, le coin garde
+// l'arithmétique évidente.
+let templateTable = null;
+
+function templates() {
+    if (templateTable) return templateTable;
+    templateTable = [];
+    for (let index = 0; index < TEMPLATE_CHUNKS.length; index += 1) {
+        const entry = TEMPLATE_CHUNKS[index];
+        if (!Array.isArray(entry) || entry.length !== 3) continue;
+        const chunk = entry.map((value) => Math.floor(Number(value)));
+        if (chunk.some((value) => !Number.isFinite(value))) continue;
+        templateTable.push({
+            index,
+            chunk,
+            src: [chunk[0] * CHUNK_SIZE, chunk[1] * CHUNK_SIZE, chunk[2] * CHUNK_SIZE]
+        });
+    }
+    return templateTable;
+}
+
+/**
+ * Le modèle d'un chunk : un tirage stable, jamais un hasard.
+ *
+ * Le même chunk reçoit toujours le même modèle, donc un joueur qui revient, ou
+ * un monde rechargé, retrouve exactement les mêmes salles. Rien n'a besoin d'être
+ * mémorisé pour que ça tienne.
+ *
+ * Avec un seul modèle, c'est toujours celui-là. En ajouter un déplace le tirage
+ * (`hash % count`) : c'est accepté tant que les salles se construisent.
+ */
+function templateFor(chunkX, chunkZ) {
+    const list = templates();
+    if (list.length === 0) return null;
+    return list[hashOf(chunkX, chunkZ) % list.length];
+}
+
+// Le socle de la salle. Le sol qu'on cherche est le premier bloc qui n'est ni de
+// l'air, ni ce socle : sans ça, la colonne d'un modèle posé sur une couche de
+// Bedrock renverrait le Bedrock, et le joueur atterrirait dans le socle.
+const BASE_BLOCK_NAME = "Bedrock";
+
+// Modèle index → { localY, name } du premier bloc solide de sa colonne centrale,
+// ou `null` tant que la colonne n'est pas lisible. Le sol est LU dans le modèle,
+// jamais configuré : c'est le bloc sur lequel le joueur atterrit.
+const templateFloors = new Map();
+
+function templateFloor(template) {
+    if (templateFloors.has(template.index)) return templateFloors.get(template.index);
+    const x = template.src[0] + PROBE_LOCAL_X;
+    const z = template.src[2] + PROBE_LOCAL_Z;
+    for (let cell = 0; cell < CHUNK_SIZE; cell += 1) {
+        const name = readBlock(x, template.src[1] + cell, z);
+        // `null` = chunk pas envoyé, pas « pas de sol » : on ne mémorise rien,
+        // une lecture ultérieure répondra.
+        if (name === null) return null;
+        if (name === "Air" || name === BASE_BLOCK_NAME) continue;
+        const floor = { localY: cell, name };
+        templateFloors.set(template.index, floor);
+        return floor;
+    }
+    // Colonne entièrement vide : un modèle sans sol. Mémorisé pour ne pas la
+    // relire 32 fois par sonde.
+    templateFloors.set(template.index, null);
+    return null;
+}
+
+/**
+ * Deux questions, une seule lecture : ce chunk est-il envoyé, et contient-il
+ * déjà une salle ?
+ *
+ * - Pas de réponse au centre → le chunk n'est pas envoyé, et cette lecture EST
+ *   la demande d'envoi. Le chunk répondra `CHUNK_LOAD_TICKS` plus tard.
+ * - Le bloc de sol du modèle est déjà là, à la bonne hauteur et avec le même
+ *   nom → la salle est déjà construite (session précédente, ou copie d'il y a
+ *   un instant). Rien à copier.
+ */
+function probeChunk(chunkX, chunkZ) {
+    const x = chunkX * CHUNK_SIZE + PROBE_LOCAL_X;
+    const z = chunkZ * CHUNK_SIZE + PROBE_LOCAL_Z;
+    const baseY = DEST_CHUNK_Y * CHUNK_SIZE;
+
+    let loaded = false;
+    for (const localY of [0, CHUNK_SIZE - 1]) {
+        if (readBlock(x, baseY + localY, z) !== null) {
+            loaded = true;
+            break;
+        }
+    }
+    if (!loaded) return { loaded: false, occupied: false };
+
+    const template = templateFor(chunkX, chunkZ);
+    const floor = template ? templateFloor(template) : null;
+    if (!floor) return { loaded: true, occupied: false };
+
+    const name = readBlock(x, baseY + floor.localY, z);
+    const occupied = name !== null && name !== "Air" && name === floor.name;
+    return { loaded: true, occupied };
+}
+
+// --- État de la génération ---
+// Un seul « monde » pour l'instant : toutes les salles vivent au même endroit.
+const generation = {
+    tick: 0,
+    // "x|z" → "queued" | "placing" | "placed". Borné à l'entourage du joueur.
+    planned: new Map(),
+    // "x|z" → premier tick où une copie dans ce chunk peut atterrir.
+    ready: new Map(),
+    // "x|z" → tick de la copie, jusqu'à ce qu'une sonde voie la salle.
+    placingSince: new Map(),
+    // Le travail à faire, dans l'ordre.
+    queue: [],
+    // Modèle index → nombre de lectures qui ont répondu `null`.
+    templateAttempts: new Map(),
+    // Modèles illisibles : désactivés pour la session, jamais réessayés.
+    disabled: new Set(),
+    // Salles que le MONDE montre construites (et non celles qu'on a demandées).
+    placed: 0,
+    failures: 0,
+    // Un `copyChunk` absent de l'API : on le dit une fois, puis on s'arrête.
+    copyUnavailable: false,
+};
+
+const lastFallWarning = new Map();
+
+/**
+ * Oublie les chunks qui ne sont plus autour du joueur.
+ *
+ * `planned` est ce qui empêche un scan toutes les quatre ticks de replanifier le
+ * même chunk : il faut le garder — mais seulement pour l'entourage, sinon il
+ * grossit de vingt-cinq entrées à chaque chunk traversé, pour toujours.
+ */
+function forgetFarChunks(playerChunkX, playerChunkZ) {
+    // Deux portées, parce que les deux états ne disent pas la même chose :
+    //   - un chunk *placé* reste connu plus loin, pour qu'un joueur qui revient
+    //     ne redemande pas sa construction (une salle ne se défait pas) ;
+    //   - un chunk *en vol* est oublié dès qu'il sort de l'anneau qu'on construit,
+    //     pour que le plan suive le joueur au lieu de s'étendre derrière lui.
+    const doneReach = VIEW_CHUNKS * 2;
+    const pendingReach = VIEW_CHUNKS + 2;
+
+    const keep = (key, reach) => {
+        const separator = key.indexOf("|");
+        const x = Number(key.slice(0, separator));
+        const z = Number(key.slice(separator + 1));
+        return Math.abs(x - playerChunkX) <= reach && Math.abs(z - playerChunkZ) <= reach;
+    };
+
+    for (const key of generation.planned.keys()) {
+        const reach = generation.planned.get(key) === "placed" ? doneReach : pendingReach;
+        if (!keep(key, reach)) generation.planned.delete(key);
+    }
+    for (const key of generation.ready.keys()) {
+        if (!keep(key, pendingReach)) generation.ready.delete(key);
+    }
+    for (const key of generation.placingSince.keys()) {
+        if (!keep(key, doneReach)) generation.placingSince.delete(key);
+    }
+}
+
+/** Met en file les chunks autour d'un joueur, du plus proche au plus loin. */
+function planAround(playerChunkX, playerChunkZ) {
+    forgetFarChunks(playerChunkX, playerChunkZ);
+
+    const radius = VIEW_CHUNKS;
+    const candidates = [];
+    for (let dx = -radius; dx <= radius; dx += 1) {
+        for (let dz = -radius; dz <= radius; dz += 1) {
+            candidates.push({
+                x: playerChunkX + dx,
+                z: playerChunkZ + dz,
+                distance: Math.abs(dx) + Math.abs(dz)
+            });
+        }
+    }
+    candidates.sort((a, b) => a.distance - b.distance || a.x - b.x || a.z - b.z);
+
+    let planned = 0;
+    for (const candidate of candidates) {
+        if (planned >= MAX_PLANNED_PER_SCAN) break;
+        if (generation.queue.length >= MAX_QUEUED) break;
+
+        const key = chunkKey(candidate.x, candidate.z);
+        if (generation.planned.has(key)) continue;
+
+        const template = templateFor(candidate.x, candidate.z);
+        if (!template || generation.disabled.has(template.index)) continue;
+
+        const probe = probeChunk(candidate.x, candidate.z);
+        // La sonde est aussi la demande : `ready` retient le premier tick où une
+        // copie peut atterrir, que le chunk ait répondu ou doive être envoyé.
+        generation.ready.set(key, probe.loaded ? generation.tick : generation.tick + CHUNK_LOAD_TICKS);
+
+        if (!probe.loaded) {
+            // Pas envoyé : le monde rattrape en `CHUNK_LOAD_TICKS`, et le prochain
+            // scan le reprend. Aucune minuterie, aucune boucle de reprise.
+            continue;
+        }
+        if (probe.occupied) {
+            // Une salle est déjà là : on ne la reconstruit pas.
+            generation.planned.set(key, "placed");
+            continue;
+        }
+
+        generation.planned.set(key, "queued");
+        generation.queue.push({ chunkX: candidate.x, chunkZ: candidate.z, template });
+        planned += 1;
+    }
+}
+
+/** Désactive un modèle pour la session et vide sa place dans la file. */
+function disableTemplate(template) {
+    generation.disabled.add(template.index);
+    for (let index = generation.queue.length - 1; index >= 0; index -= 1) {
+        if (generation.queue[index].template.index !== template.index) continue;
+        generation.planned.delete(chunkKey(generation.queue[index].chunkX, generation.queue[index].chunkZ));
+        generation.queue.splice(index, 1);
+    }
+}
+
+/**
+ * Copie un chunk de la file, ou le laisse tomber parce qu'il n'y a rien à faire.
+ *
+ * Trois cas, et aucun n'est réessayé dans une boucle :
+ *
+ *   - la **destination n'est pas prête** — le serveur a été prié par une sonde,
+ *     il répond `CHUNK_LOAD_TICKS` plus tard. L'entrée retourne en fin de file ;
+ *   - le **modèle ne se lit pas** — `copyChunk` ne ferait rien, en silence.
+ *     On lit, on compte, et après `TEMPLATE_READ_ATTEMPTS` on désactive le
+ *     modèle en le disant ;
+ *   - les **deux bouts répondent** — une copie, faite dans le tick.
+ */
+function placeOne() {
+    const item = generation.queue.shift();
+    if (!item) return;
+
+    const key = chunkKey(item.chunkX, item.chunkZ);
+    const state = generation.planned.get(key);
+    if (state === "placing" || state === "placed") return;
+    if (generation.disabled.has(item.template.index)) {
+        generation.planned.delete(key);
+        return;
+    }
+
+    // La destination d'abord : une copie dans un chunk non envoyé est perdue
+    // sans erreur, et la salle manque simplement.
+    const readyAt = generation.ready.get(key);
+    if (readyAt === undefined) {
+        // Aucune sonde n'a daté ce chunk : on l'oublie plutôt que de le faire
+        // tourner en fin de file. Le prochain scan le sonde et le redate.
+        generation.planned.delete(key);
+        return;
+    }
+    if (generation.tick < readyAt) {
+        // Pas encore le droit d'écrire : le serveur a été prié, il répondra.
+        generation.planned.delete(key);
+        generation.queue.push(item);
+        return;
+    }
+    generation.ready.delete(key);
+
+    // La source : `copyChunk` lit le modèle à n'importe quelle cellule de son
+    // chunk, donc le coin suffit.
+    if (readBlock(item.template.src[0], item.template.src[1], item.template.src[2]) === null) {
+        generation.planned.delete(key);
+        const attempts = (generation.templateAttempts.get(item.template.index) || 0) + 1;
+        generation.templateAttempts.set(item.template.index, attempts);
+        if (attempts < TEMPLATE_READ_ATTEMPTS) {
+            // La lecture elle-même est la demande d'envoi : une seconde chance
+            // n'est pas de l'optimisme, c'est la seule façon qu'un modèle en
+            // retard de deux ticks serve un jour. En fin de file, pour que le
+            // reste continue pendant l'attente.
+            generation.queue.push(item);
+            return;
+        }
+        api.log(`modèle ${item.template.index} (${item.template.src.join(", ")}) illisible après ${attempts} lectures : désactivé`);
+        disableTemplate(item.template);
+        generation.failures += 1;
+        return;
+    }
+    generation.templateAttempts.delete(item.template.index);
+
+    if (typeof api.copyChunk !== "function") {
+        if (!generation.copyUnavailable) {
+            generation.copyUnavailable = true;
+            api.log("api.copyChunk est absent : la génération de chunks est désactivée");
+        }
+        generation.planned.delete(key);
+        return;
+    }
+
+    const from = item.template.src;
+    const to = [
+        item.chunkX * CHUNK_SIZE,
+        DEST_CHUNK_Y * CHUNK_SIZE,
+        item.chunkZ * CHUNK_SIZE
+    ];
+
+    api.copyChunk(from, to);
+    generation.planned.set(key, "placing");
+    generation.placingSince.set(key, generation.tick);
+}
+
+/**
+ * Lit les copies qui n'ont pas encore été vues.
+ *
+ * Une copie est faite dans le tick, mais ce que le monde montre n'est que ce que
+ * le serveur a appliqué : la vérification se fait donc au tick SUIVANT, jamais
+ * dans celui de la copie. C'est toute la différence entre compter une demande et
+ * compter une salle.
+ *
+ * Une salle toujours invisible après `CHUNK_LOAD_TICKS` manque vraiment :
+ * l'entrée est oubliée, et le prochain scan la remet en file, à une copie près.
+ * Ce n'est pas une boucle de reprise — le scan EST la reprise.
+ */
+function verifyCopied() {
+    for (const [key, state] of generation.planned) {
+        if (state !== "placing") continue;
+        const since = generation.placingSince.get(key);
+        if (since === undefined || generation.tick <= since) continue;
+
+        const separator = key.indexOf("|");
+        const chunkX = Number(key.slice(0, separator));
+        const chunkZ = Number(key.slice(separator + 1));
+
+        if (probeChunk(chunkX, chunkZ).occupied) {
+            generation.planned.set(key, "placed");
+            generation.placed += 1;
+            generation.placingSince.delete(key);
+            continue;
+        }
+        if (generation.tick - since < CHUNK_LOAD_TICKS) continue;
+        generation.planned.delete(key);
+        generation.placingSince.delete(key);
+        generation.failures += 1;
+    }
+}
+
+/**
+ * Rattrape un joueur tombé dans un chunk pas encore copié.
+ *
+ * Le sol vient du modèle (lu, pas configuré) : le joueur est remis au centre de
+ * la salle de son chunk, juste au-dessus de ce sol. Seulement si ce chunk est
+ * déjà `placed` — sinon on le laisserait tomber dans une salle qui n'existe pas.
+ */
+function guardFalls() {
+    for (const playerId of playerIds()) {
+        const pos = playerPosition(playerId);
+        if (!pos) continue;
+
+        const chunkX = Math.floor(pos[0] / CHUNK_SIZE);
+        const chunkZ = Math.floor(pos[2] / CHUNK_SIZE);
+        if (generation.planned.get(chunkKey(chunkX, chunkZ)) !== "placed") continue;
+
+        const template = templateFor(chunkX, chunkZ);
+        const floor = template ? templateFloor(template) : null;
+        if (!floor) continue;
+
+        const floorY = DEST_CHUNK_Y * CHUNK_SIZE + floor.localY;
+        if (pos[1] >= floorY - FALL_MARGIN) continue;
+
+        try {
+            api.setPosition(playerId, [
+                chunkX * CHUNK_SIZE + PROBE_LOCAL_X,
+                floorY + LANDING_ABOVE_FLOOR,
+                chunkZ * CHUNK_SIZE + PROBE_LOCAL_Z
+            ]);
+            const last = lastFallWarning.get(playerId) || -FALL_WARNING_COOLDOWN;
+            if (generation.tick - last >= FALL_WARNING_COOLDOWN) {
+                lastFallWarning.set(playerId, generation.tick);
+                api.sendMessage(playerId, "Tu es tombé dans une zone pas encore générée.", { color: "orange" });
+            }
+        } catch (_) {
+            // Joueur parti entre la lecture et le téléport : rien à faire.
+        }
+    }
+}
+
+/** Le tick de la génération : scanner, copier, vérifier. */
+function chunkTick() {
+    generation.tick += 1;
+
+    // Rien à faire si l'API ne sait pas copier, ou si tous les modèles sont
+    // tombés : on s'arrête au lieu de tourner à vide.
+    if (generation.copyUnavailable) return;
+    if (generation.disabled.size >= templates().length) return;
+
+    // Premier scan au tick 1, puis un toutes les `SCAN_TICKS`.
+    if (generation.tick === 1 || generation.tick % SCAN_TICKS === 0) {
+        for (const playerId of playerIds()) {
+            const pos = playerPosition(playerId);
+            if (!pos) continue;
+            planAround(Math.floor(pos[0] / CHUNK_SIZE), Math.floor(pos[2] / CHUNK_SIZE));
+        }
+    }
+
+    for (let copy = 0; copy < COPIES_PER_TICK; copy += 1) placeOne();
+    verifyCopied();
+    if (FALL_GUARD) guardFalls();
+}
+
+// ===========================================================================
+// ÉVÉNEMENTS
+// ===========================================================================
 
 // Détection du changement de zone / arrêt sur un bloc
 onBlockStandStop = (playerId, x, y, z) => {
     updateChunkCamera(playerId, x, y, z);
 };
 
-// Détection continue salle <-> couloir pendant le déplacement.
-// Si ces événements n'existent pas dans ton API, ils sont ignorés.
+// Le monde n'a qu'un tick : caméra et génération y passent tous les deux.
 onTick = () => {
     updateAllCameras();
+    chunkTick();
 };
 
 onPlayerMove = (playerId, x, y, z) => {
     updateChunkCamera(playerId, x, y, z);
 };
 
-// Commande /cam
+// Commandes : /cam (vue du haut) et /chunks (état de la génération)
 playerCommand = (playerId, cmd) => {
-    if (cmd.trim().toLowerCase() !== "cam") return;
+    const command = String(cmd || "").trim().toLowerCase();
+
+    if (command === "chunks") {
+        const template = templates()[0];
+        const floor = template ? templateFloor(template) : null;
+        api.sendMessage(
+            playerId,
+            `Génération : ${generation.placed} salle(s) posée(s), ${generation.queue.length} en file, `
+            + `${generation.failures} échec(s), ${generation.disabled.size} modèle(s) désactivé(s). `
+            + `Sol du modèle : ${floor ? `${floor.name} (y local ${floor.localY})` : "illisible"}.`,
+            { color: "aqua" }
+        );
+        return false;
+    }
+
+    if (command !== "cam") return;
 
     camEnabled[playerId] = !camEnabled[playerId];
 
@@ -161,8 +735,8 @@ playerCommand = (playerId, cmd) => {
         delete roomChunk[playerId];
         delete playerCamY[playerId];
 
-        const [x, y, z] = api.getPosition(playerId);
-        updateChunkCamera(playerId, x, y, z);
+        const pos = playerPosition(playerId);
+        if (pos) updateChunkCamera(playerId, pos[0], pos[1], pos[2]);
 
         api.sendMessage(playerId, "Top view enabled", { color: "lime" });
     } else {
@@ -188,4 +762,5 @@ onPlayerLeave = (playerId) => {
     delete roomChunk[playerId];
     delete playerCamY[playerId];
     delete camEnabled[playerId];
+    lastFallWarning.delete(playerId);
 };
