@@ -90,7 +90,14 @@ recopie la salle, ce qui est visuellement identique.
 | Commande | Effet |
 | --- | --- |
 | `/cam` | active / désactive la vue du haut |
-| `/chunks` | diagnostic complet : budget `n / 40` et plafond atteint ou non, ticks écoulés, joueurs vus, API disponibles, nombre de salles, source et sol du modèle, état du chunk du joueur |
+| `/chunks` | **bouton de test** : premier appui → téléport au centre d'une salle tirée au hasard ; deuxième appui → arrêt de la génération + retour exact à la position de départ |
+| `/chunks info` | diagnostic complet : budget `n / 40` et plafond atteint ou non, ticks écoulés, joueurs vus, API disponibles, nombre de salles, source et sol du modèle, état du chunk du joueur |
+
+Chaque appui de `/chunks` tire une coordonnée de chunk dans la zone de Dungeon-Break —
+x et z en chunks de **-3125 à 3124**, soit ±100 000 blocs — téléporte au centre de la salle
+(`16`, sol du modèle + 2,5, `16` en local) et **remet le budget de 40 chunks à zéro** : un
+essai repart toujours d'une zone neuve. Le retour se fait à la position exacte enregistrée
+au premier appui.
 
 `/chunks` existe pour une raison précise : une génération silencieuse a deux causes possibles,
 et il les sépare — **`Ticks écoulés : 0`** veut dire que le callback n'est pas appelé, une

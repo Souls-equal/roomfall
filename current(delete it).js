@@ -240,6 +240,16 @@ const MAX_QUEUED = 96;
 // déjà construites, donc une salle comptée ne l'est jamais deux fois.
 const MAX_TOTAL_CHUNKS = 40;
 
+// Zone de tirage de `/chunks`, reprise de Dungeon-Break : x et z en chunks, de
+// -3125 à 3124, soit ±100 000 blocs. Une salle tirée là est loin de tout ce qui
+// existe déjà, donc chaque essai repart d'une zone neuve.
+const RANDOM_CHUNK_MIN = -3125;
+const RANDOM_CHUNK_MAX = 3124;
+
+// Rayon (en chunks) dans lequel une salle construite peut servir de filet : au
+// delà, mieux vaut laisser tomber que téléporter un joueur à l'autre bout du monde.
+const RESCUE_RADIUS_CHUNKS = 3;
+
 // Lectures d'un modèle avant de le désactiver pour la session. Pas une seule :
 // une lecture est aussi la demande d'envoi du chunk, qui prend deux ticks. Pas
 // l'infini non plus : un modèle vraiment absent ne doit pas coûter une lecture
@@ -499,6 +509,8 @@ const generation = {
     copyUnavailable: false,
     // Demande un scan au prochain tick, sans toucher à `tick`.
     forceScan: false,
+    // `/chunks` a arrêté la génération : plus de scan, plus de copie.
+    paused: false,
 };
 
 const lastFallWarning = new Map();
@@ -826,6 +838,9 @@ function guardFalls() {
         if (pos[1] >= baseY - FALL_MARGIN || pos[1] <= baseY - CHUNK_SIZE) continue;
         const target = nearestBuiltChunk(chunkX, chunkZ);
         if (!target) continue;
+        // Seulement une salle proche : un essai `/chunks` laisse ses salles à
+        // 100 000 blocs, et personne ne veut y être renvoyé.
+        if ((target.x - chunkX) ** 2 + (target.z - chunkZ) ** 2 > RESCUE_RADIUS_CHUNKS ** 2) continue;
         try {
             api.setPosition(playerId, roomLanding(target.x, target.z));
             warnFall(playerId, "Cette zone n'est pas générée : retour dans la dernière salle.");
@@ -846,6 +861,9 @@ function warnFall(playerId, text) {
 /** Le tick de la génération : scanner, copier, vérifier. */
 function chunkTick() {
     generation.tick += 1;
+
+    // `/chunks` (deuxième appui) arrête tout : ni scan, ni copie, ni filet.
+    if (generation.paused) return;
 
     // Rien à faire si l'API ne sait pas copier, ou si tous les modèles sont
     // tombés : on s'arrête au lieu de tourner à vide.
@@ -880,6 +898,102 @@ function chunkTick() {
     for (let copy = 0; copy < COPIES_PER_TICK; copy += 1) placeOne();
     verifyCopied();
     if (FALL_GUARD) guardFalls();
+}
+
+// ===========================================================================
+// `/chunks` — une salle au hasard, puis retour
+// ===========================================================================
+//
+// Utilisé comme un bouton de test, en trois temps :
+//
+//   premier appui  → une salle est tirée au hasard dans la zone de Dungeon-Break,
+//                    le joueur est téléporté au centre, la génération repart de
+//                    zéro autour de lui (budget complet) ;
+//   deuxième appui → la génération s'arrête et le joueur revient exactement là
+//                    où il a lancé la commande ;
+//   troisième appui → nouveau tirage, nouvel essai.
+//
+// Le diagnostic complet reste accessible par `/chunks info`.
+
+const chunkRun = {
+    active: false,
+    returnPos: null,
+    origin: null,
+};
+
+function randomChunkCoord() {
+    return RANDOM_CHUNK_MIN + Math.floor(Math.random() * (RANDOM_CHUNK_MAX - RANDOM_CHUNK_MIN + 1));
+}
+
+/** Remet la génération à neuf : nouveau budget, nouvelle file, nouveau plan. */
+function resetGeneration() {
+    generation.queue.length = 0;
+    generation.planned.clear();
+    generation.ready.clear();
+    generation.placingSince.clear();
+    generation.built.clear();
+    generation.placed = 0;
+    generation.existing = 0;
+    generation.failures = 0;
+    generation.capped = false;
+    generation.paused = false;
+    generation.forceScan = true;
+}
+
+/** Premier appui : salle au hasard, téléport au centre, génération relancée. */
+function startChunkRun(playerId) {
+    const pos = playerPosition(playerId);
+    if (!pos) return false;
+
+    chunkRun.returnPos = pos.slice();
+    const chunkX = randomChunkCoord();
+    const chunkZ = randomChunkCoord();
+    chunkRun.origin = [chunkX, chunkZ];
+    chunkRun.active = true;
+    resetGeneration();
+
+    try {
+        // Le centre de la salle : son sol vient du modèle, donc l'arrivée est au
+        // bon niveau même si le chunk n'est pas encore copié (la copie suit).
+        api.setPosition(playerId, roomLanding(chunkX, chunkZ));
+    } catch (_) {
+        return false;
+    }
+
+    api.sendMessage(
+        playerId,
+        `Salle aléatoire : chunk ${chunkX}, ${chunkZ} — tu es au centre. `
+        + `Relance /chunks pour arrêter et revenir.`,
+        { color: "lime" }
+    );
+    return true;
+}
+
+/** Deuxième appui : on arrête la génération et on revient au point de départ. */
+function stopChunkRun(playerId) {
+    chunkRun.active = false;
+    generation.paused = true;
+    generation.queue.length = 0;
+    generation.planned.clear();
+    generation.ready.clear();
+    generation.placingSince.clear();
+
+    const back = chunkRun.returnPos;
+    if (back) {
+        try {
+            api.setPosition(playerId, back);
+        } catch (_) {
+            // Joueur parti entre-temps : rien à faire.
+        }
+    }
+
+    api.sendMessage(
+        playerId,
+        `Génération arrêtée — ${generation.built.size} salle(s) dans cette zone`
+        + `${back ? ", retour à ta position." : "."}`,
+        { color: "orange" }
+    );
+    return true;
 }
 
 /**
@@ -958,10 +1072,19 @@ onPlayerJoin = (playerId) => {
 
 // Commandes : /cam (vue du haut) et /chunks (état de la génération)
 playerCommand = (playerId, cmd) => {
-    const command = String(cmd || "").trim().replace(/^[/!]/, "").split(/\s+/)[0].toLowerCase();
+    const parts = String(cmd || "").trim().replace(/^[/!]/, "").split(/\s+/);
+    const command = (parts[0] || "").toLowerCase();
+    const argument = (parts[1] || "").toLowerCase();
 
     if (command === "chunks") {
-        reportGeneration(playerId);
+        // `/chunks info` : le diagnostic, sans bouger le joueur.
+        if (argument === "info" || argument === "etat" || argument === "état") {
+            reportGeneration(playerId);
+            return true;
+        }
+        // `/chunks` : une salle au hasard, puis retour.
+        if (chunkRun.active) stopChunkRun(playerId);
+        else startChunkRun(playerId);
         return true; // commande exécutée : le chat ne la traite pas
     }
 
