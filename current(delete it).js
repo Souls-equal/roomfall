@@ -181,11 +181,12 @@ function updateAllCameras() {
 // Coordonnées de CHUNK, pas de blocs : [-17, 0, 2] est le chunk qui commence au
 // bloc x = -544, z = 64. Un pas de 1 sur x vaut 32 blocs.
 //
-// Les salles sont construites dans un rectangle de chunks : x de -17 à -10
-// (8 valeurs) × z de 2 à 4 (3 valeurs), à l'étage 0 — 24 salles au total.
-const TEMPLATE_X = [-17, -10];
+// Les salles d'origine sont construites dans un rectangle de chunks :
+// x de -17 à -11 (7 valeurs) × z de -4 à 2 (7 valeurs), à l'étage 0 — soit
+// 49 salles entre les chunks [-17, 0, -4] et [-11, 0, 2].
+const TEMPLATE_X = [-17, -11];
 const TEMPLATE_Y = 0;
-const TEMPLATE_Z = [2, 4];
+const TEMPLATE_Z = [-4, 2];
 
 /** Tous les chunks du rectangle, dans un ordre stable. */
 function roomTemplateChunks() {

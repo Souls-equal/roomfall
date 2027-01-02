@@ -24,13 +24,13 @@ En haut du fichier, en **coordonnées de chunk** (pas de blocs). Les salles occu
 rectangle de chunks :
 
 ```js
-const TEMPLATE_X = [-17, -10];   // 8 valeurs
+const TEMPLATE_X = [-17, -11];   // 7 valeurs
 const TEMPLATE_Y = 0;
-const TEMPLATE_Z = [2, 4];       // 3 valeurs → 24 salles
+const TEMPLATE_Z = [-4, 2];      // 7 valeurs → 49 salles
 ```
 
 Un pas de 1 sur x vaut 32 blocs. Chaque chunk reçoit **une salle tirée au hasard parmi
-les 24**, par un hash stable de sa position : la distribution est aléatoire, mais un chunk
+les 49**, par un hash stable de sa position : la distribution est aléatoire, mais un chunk
 garde toujours la même salle — un joueur qui revient, ou un monde rechargé, retrouve
 exactement les mêmes. Ajouter une coordonnée dans le rectangle suffit à l'ajouter au tirage.
 
@@ -107,6 +107,35 @@ et il les sépare — **`Ticks écoulés : 0`** veut dire que le callback n'est 
 > Le tick du monde s'appelle **`tick`**, pas `onTick`. Un `onTick` n'est jamais appelé — et
 > c'est exactement ce qui faisait que rien ne se générait, sans aucune erreur.
 > `playerCommand` renvoie **`true`** quand la commande a été exécutée.
+
+---
+
+## 1bis. Ajouter des murs aux salles d'origine — `walls-in-templates.js`
+
+Outil **séparé**, à usage unique : il entoure d'un mur chacune des salles du rectangle
+`[-17, 0, -4]` → `[-11, 0, 2]`, dans le monde lui-même. Les salles copiées ensuite
+héritent des murs, puisque le générateur ne fait que copier les chunks modèles.
+
+```
+1. colle walls-in-templates.js À LA PLACE du code du monde
+   (pas à la suite : les deux définissent `tick`, le dernier écraserait l'autre)
+2. tape /walls
+3. remets ton code habituel
+```
+
+| Réglage | Effet |
+| --- | --- |
+| `WALL_BLOCK` | bloc des murs — `"Cobblestone"` par défaut |
+| `WALL_HEIGHT` | hauteur des murs au-dessus du sol — `4` |
+| `DOOR_WIDTH` | ouverture au milieu de chaque côté — `3` (0 = salle fermée) |
+| `DOOR_HEIGHT` | hauteur de l'ouverture — `3`, donc un linteau au-dessus |
+| `ROOMS_PER_TICK`, `TICKS_BETWEEN_ROOMS` | rythme : 49 salles en ≈ 5 s |
+
+Le sol est **lu** (premier bloc ni Air ni Bedrock de la colonne centrale), donc les murs se
+posent juste au-dessus du vrai sol et **ne le remplacent jamais**. Une salle par tick au plus,
+huit `setBlockRect` par salle, avec repli sur `setBlock` si `setBlockRect` manque.
+Relancer `/walls` repose exactement les mêmes blocs — l'opération est idempotente.
+`/walls stop` arrête en cours de route.
 
 ---
 
