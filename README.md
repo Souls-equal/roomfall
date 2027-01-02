@@ -1,159 +1,263 @@
 # roomfall
 
-Code du monde Bloxd : caméra vue du haut + génération de chunks autour des joueurs.
+Un donjon pour Bloxd.io, fait de **salles copiées chunk par chunk**, reliées en un
+chemin qui mène toujours à une sortie. La sortie est un carré de portails violets :
+marcher dessus éteint l'écran au noir et dépose le joueur dans un **étage neuf**,
+à une autre coordonnée du ciel.
 
-Tout tient dans un seul fichier, `current(delete it).js`, à coller dans l'éditeur de code du monde.
+Le fichier à coller dans l'éditeur de code du monde est **`world-code/worldCode.js`**.
+Il est généré : on ne l'édite pas à la main.
 
 ---
 
-## 1. Génération de chunks
+## 1. Où est le code
 
-Chaque salle est **un chunk Bloxd complet de 32×32×32**, construit à la main dans le monde
-et copié en place en **un seul appel** :
+```
+src/                    le jeu, un module par sujet
+  config.js             tous les nombres, en un seul endroit
+  path.js               le chemin de salles (marche sans retour, reproductible)
+  templates.js          les 49 salles modèles, et le sol lu dedans
+  layout.js             la géométrie d'un chunk : portes, murs de couloir, portail
+  walls.js              écriture de pavés, découpés sous la limite de 360 blocs
+  loader.js             la file de génération : planifier, copier, vérifier, meubler
+  levels.js             un niveau par joueur : arrivée, sortie, chute, changement d'étage
+  fade.js               le fondu au noir du changement d'étage
+  camera.js             la caméra vue du haut
+  util.js               clés de chunk, hash, hasard reproductible, lectures sûres
+  worldCode.js          l'entrée : assemble les modules et déclare les callbacks Bloxd
+tools/build-world-code.mjs   esbuild + vérifications → world-code/worldCode.js
+tests/                  le générateur, joué contre un faux serveur Bloxd
+world-code/worldCode.js le livrable (généré, commité : c'est ce que Bloxd exécute)
+```
+
+| Commande | Effet |
+| --- | --- |
+| `npm install` | une fois, pour esbuild |
+| `npm run build` | régénère `world-code/worldCode.js` |
+| `npm run check` | échoue si le livrable n'est pas à jour, ou ne compile pas |
+| `npm test` | joue les tests (aucun serveur Bloxd n'est nécessaire) |
+| `npm run watch` | régénère à chaque sauvegarde dans `src/` |
+
+Le workflow `.github/workflows/world-code.yml` fait la même chose sur GitHub : il
+teste sur chaque PR, refuse une PR dont le livrable est périmé, et régénère +
+commite `world-code/worldCode.js` quand `main` avance.
+
+---
+
+## 2. Un donjon, c'est un chemin
+
+Un niveau tire une **origine au hasard** dans le ciel (chunks ±3125, soit
+±100 000 blocs), puis un **chemin de 6 à 10 salles** : une marche aléatoire qui ne
+repasse jamais par une case.
+
+```
+   [entrée]──[salle]──[salle]
+                  │
+             [salle]──[sortie]  ← portail violet au sol
+```
+
+Chaque salle est un **chunk Bloxd complet de 32×32×32**, copié d'un seul appel :
 
 ```js
 api.copyChunk([srcX, srcY, srcZ], [destX, destY, destZ]);
 ```
 
-Le générateur ne construit aucune géométrie : il copie. Une salle existe ou elle n'existe pas,
-il n'y a aucun état intermédiaire.
+Le générateur ne construit aucune géométrie : il **copie**. Une salle existe ou
+elle n'existe pas, il n'y a pas d'état intermédiaire.
 
-### Déclarer les modèles
+Seules les salles du chemin sont construites. Les chunks qui ne sont pas sur le
+chemin restent vides, et les murs les rendent inaccessibles : on ne peut pas
+sortir du chemin, donc on ne tombe jamais dans le vide.
 
-En haut du fichier, en **coordonnées de chunk** (pas de blocs). Les salles occupent un
-rectangle de chunks :
+La graine du chemin est stable : un niveau donné se rejoue à l'identique.
+
+---
+
+## 3. Les salles modèles
+
+Elles se déclarent **en coordonnées de chunk**, en haut de `src/templates.js` :
 
 ```js
-const TEMPLATE_X = [-17, -11];   // 7 valeurs
-const TEMPLATE_Y = 0;
-const TEMPLATE_Z = [-4, 2];      // 7 valeurs → 49 salles
+export const TEMPLATE_X = [-17, -11];   // 7 valeurs
+export const TEMPLATE_Y = 0;
+export const TEMPLATE_Z = [-4, 2];      // 7 valeurs → 49 salles
 ```
 
-Un pas de 1 sur x vaut 32 blocs. Chaque chunk reçoit **une salle tirée au hasard parmi
-les 49**, par un hash stable de sa position : la distribution est aléatoire, mais un chunk
-garde toujours la même salle — un joueur qui revient, ou un monde rechargé, retrouve
-exactement les mêmes. Ajouter une coordonnée dans le rectangle suffit à l'ajouter au tirage.
+Un pas de 1 sur x vaut 32 blocs. Chaque chunk du chemin reçoit **une salle tirée
+au hasard parmi les 49**, par un hash stable de sa position : la distribution est
+aléatoire, mais un chunk garde toujours la même salle.
 
-Un modèle doit respecter deux choses :
+La **sortie** est toujours le même chunk modèle (`EXIT_TEMPLATE_CHUNK`, par défaut
+une des 49 salles) : les blocs de portail sont écrits par le générateur sur son
+sol, donc aucun chunk de plus n'est nécessaire. Le jour où une vraie salle de
+sortie existe, il suffit de changer cette coordonnée.
+
+### Ce qu'un modèle doit respecter
 
 | Règle | Pourquoi |
 | --- | --- |
-| Le chunk source doit être **chargé** | `copyChunk` ne fait rien depuis un chunk non chargé, sans erreur |
-| La colonne du centre (`x 16`, `z 16` en local) doit avoir un **sol** | c'est ce bloc qui est lu pour savoir où le joueur atterrit, et pour y écrire la marque de la salle |
+| Le chunk source doit être **chargé** | `copyChunk` ne copie rien depuis un chunk non chargé, sans erreur ni message |
+| La colonne du centre (`x 16`, `z 16` en local) doit avoir un **sol** | c'est ce bloc qui donne la hauteur d'atterrissage et le niveau des murs |
+| La salle doit tenir dans `x 6..25`, `z 9..22`, avec **quatre portes de 4 blocs de large et 3 de haut**, une au centre de chaque face | c'est là que le générateur rebouche, et c'est la géométrie que connaît la caméra |
 
-Le sol est **lu**, jamais configuré : le premier bloc qui n'est ni de l'air ni du Bedrock,
-en montant depuis le bas du chunk.
+Le sol est **lu**, jamais configuré : c'est le premier bloc de la colonne centrale
+qui n'est ni de l'air ni du socle (`Bedrock`). Déplacer un modèle, ou changer son
+sol, ne demande donc aucun réglage.
 
-### Réglages
+Les 50 chunks modèles sont demandés dès le chargement du monde : un `getBlock`
+sur un chunk non envoyé **est** la demande d'envoi, et le chunk répond deux ticks
+plus tard.
 
-| Constante | Rôle |
+---
+
+## 4. Les murs : fermer ce qui ne mène nulle part
+
+Une salle modèle a quatre portes. Sur le chemin, une porte mène à la salle
+voisine ; les autres mènent à un chunk vide — donc au vide. Le générateur les
+rebouche, et borde les couloirs :
+
+| Cas | Ce qui est écrit |
 | --- | --- |
-| `VIEW_CHUNKS` | chunks générés autour de chaque joueur — `1` = **3×3**, les 8 chunks autour du sien |
-| `MAX_TOTAL_CHUNKS` | nombre maximal de chunks porteurs d'une salle — `40`, puis la génération s'arrête |
-| `DEST_CHUNK_Y` | étage (en chunks) où les salles sont copiées — `2` = blocs 64 à 95 |
-| `SCAN_TICKS` | ticks entre deux scans de l'entourage |
-| `CHUNK_LOAD_TICKS` | délai mesuré entre la lecture d'un chunk et le moment où il accepte une copie |
-| `COPIES_PER_TICK` | copies par tick — jamais plus de 1 : une copie écrit 32 768 blocs |
-| `MAX_PLANNED_PER_SCAN`, `MAX_QUEUED` | bornes pour qu'un scan ne devienne jamais un tick interminable |
-| `TEMPLATE_READ_ATTEMPTS` | lectures avant de désactiver un modèle illisible |
-| `FALL_GUARD`, `FALL_MARGIN` | remise dans une salle d'un joueur qui tombe hors de la bande de génération |
+| Porte **fermée** | un pavé de 4×3 blocs dans l'ouverture, à la hauteur des murs |
+| Porte **ouverte** | deux murs latéraux, de la porte jusqu'au bord du chunk, sur 4 blocs de haut |
+| Salle de **sortie** | un carré de 6×6 blocs de `"Purple Portal"` au sol, au centre |
 
-### Ce que fait un tick
+Tout est écrit en `"Darkstone Bricks"`, avec `api.setBlockRect(min, max, block)`.
+Cet appel est limité à **360 blocs** : `walls.js` découpe chaque pavé en tranches
+sous cette limite, et un test vérifie qu'aucun appel ne la dépasse.
 
-1. **Scan** (tous les `SCAN_TICKS`) — pour chaque joueur, les 9 chunks de son anneau 3×3
-   sont examinés du plus proche au plus loin, dans la limite du budget de la carte. Chaque candidate
-   coûte **une seule lecture** : au centre du chunk, deux questions à la fois —
-   *ce chunk est-il envoyé ?* et *contient-il déjà une salle ?*
-2. **Copie** (`COPIES_PER_TICK`) — un chunk dont la destination n'est pas prête retourne en
-   fin de file ; un modèle illisible est compté, puis désactivé en le disant.
-3. **Vérification** — la copie est relue au tick **suivant**, jamais dans le sien : une salle
-   comptée est une salle que le monde montre. Toujours invisible après `CHUNK_LOAD_TICKS`,
-   elle est oubliée et le prochain scan la remet en file.
+Les murs de la salle elle-même, eux, viennent du modèle : le générateur n'écrit
+que ce qui dépend du chemin — il ne redessine jamais une salle.
 
-Le budget de la carte est **fini** : `MAX_TOTAL_CHUNKS = 40` chunks, au-delà desquels la
-génération s'arrête (le compte est tenu par chunk, y compris les salles trouvées déjà là,
-donc une salle n'est jamais comptée deux fois). Le planificateur réserve ce budget, y
-compris pour les copies en vol : un anneau de 9 ne peut donc pas faire déborder le plafond.
+---
 
-Le générateur ne fait que **copier et lire des blocs**. La seule écriture est une **marque**
-posée avec `setBlockData` sur le bloc de sol d'une salle confirmée : elle stocke des données
-sur un bloc existant sans le changer, et elle survit au redémarrage. C'est ce qui répond à
-« avons-nous déjà copié ici ? » — comparer le nom du bloc de sol ne marche pas : sur un monde
-plat en herbe, le terrain naturel porte le même nom que le modèle, et tous les chunks
-passaient pour déjà construits (rien n'était jamais copié).
+## 5. La génération
 
-Sans `setBlockData` dans l'API, il reste la mémoire de session : un aller-retour lointain
-recopie la salle, ce qui est visuellement identique.
+Pour chaque joueur, les **9 chunks de son anneau 3×3** sont examinés, du plus
+proche au plus loin, et seuls ceux qui sont sur le chemin sont retenus. Un chunk
+passe par quatre états, et aucun n'est sauté :
 
-### Commandes
+```
+queued     dans la file, son chunk de destination a été demandé
+placing    la copie est faite, on attend de la voir
+placed     la salle est là (relue au tick suivant)
+decorated  les murs et, pour la sortie, le portail sont posés
+```
+
+Deux règles du moteur gouvernent ce fichier :
+
+1. **Une copie ratée est un silence.** `copyChunk` ne fait rien si la source n'est
+   pas chargée. On lit donc la source et la destination avant de copier.
+2. **On ne vérifie jamais dans le tick de la copie.** La salle est relue au tick
+   suivant ; une salle comptée est une salle que le monde montre. Toujours
+   invisible après `chunkLoadTicks`, elle est oubliée et le prochain scan la
+   remet en file.
+
+Un chunk copié par tick (une copie écrit 32 768 blocs), un scan toutes les
+`scanTicks`. Le budget d'un niveau est **fini** : `maxTotalChunks = 40`, copies en
+vol comprises. Au-delà, `capped` est vrai et la génération s'arrête.
+
+Un modèle dont le sol reste illisible après `templateReadAttempts` lectures est
+désactivé pour la session, en le disant dans le log : il ne coûte plus une sonde
+par scan.
+
+---
+
+## 6. Le passage à l'étage
+
+1. Le joueur pose les pieds sur le portail (`floorY + 1`, tolérance d'un saut :
+   passer au-dessus en vol ne compte pas).
+2. Fondu au noir — `cameraTint` en `[0, 0, 0, alpha]`, 1000 ms pour éteindre,
+   250 ms de noir, 1000 ms pour rallumer. Rien n'est écrit, rien ne clignote.
+3. **Pendant le noir** : nouvelle origine au hasard, nouveau chemin, et le joueur
+   est téléporté au centre de la salle de départ à `floorY + 2.5`.
+4. L'écran se rallume dès que cette salle est `decorated` (au plus tard après
+   `arrivalTimeoutMs`).
+
+Un joueur qui passe sous le sol de sa salle est remis dedans ; une chute longue
+(ou une sortie du chemin) repart d'un niveau neuf, écran noir.
+
+---
+
+## 7. La caméra
+
+`/cam` bascule la vue du haut.
+
+- **Dans la salle** : caméra `fixed`, centrée sur la salle, `+13.5` blocs
+  au-dessus du joueur, inclinée d'un bloc vers `-z`. Elle ne tourne jamais.
+- **Dans les couloirs** : caméra `follow` native, que le client anime.
+
+L'inclinaison n'est pas un détail : une caméra qui regarde exactement à la
+verticale n'a pas de « haut », le moteur prend alors le regard du joueur comme
+référence et l'image tourne. `api.setCameraDirection` n'aide pas : il tourne le
+*joueur*, pas la caméra.
+
+---
+
+## 8. Commandes
 
 | Commande | Effet |
 | --- | --- |
-| `/cam` | active / désactive la vue du haut |
-| `/chunks` | **bouton de test** : premier appui → téléport au centre d'une salle tirée au hasard ; deuxième appui → arrêt de la génération + retour exact à la position de départ |
-| `/chunks info` | diagnostic complet : budget `n / 40` et plafond atteint ou non, ticks écoulés, joueurs vus, API disponibles, nombre de salles, source et sol du modèle, état du chunk du joueur |
+| `/cam` | active / coupe la vue du haut |
+| `/chunks` (ou `/level`) | passe à l'étage suivant — le bouton de test du portail, sans avoir à marcher |
+| `/chunks info` | état du niveau : graine, origine, sortie, chunks posés / meublés, échecs, budget |
 
-Chaque appui de `/chunks` tire une coordonnée de chunk dans la zone de Dungeon-Break —
-x et z en chunks de **-3125 à 3124**, soit ±100 000 blocs — téléporte au centre de la salle
-(`16`, sol du modèle + 2,5, `16` en local) et **remet le budget de 40 chunks à zéro** : un
-essai repart toujours d'une zone neuve. Le retour se fait à la position exacte enregistrée
-au premier appui.
-
-`/chunks` existe pour une raison précise : une génération silencieuse a deux causes possibles,
-et il les sépare — **`Ticks écoulés : 0`** veut dire que le callback n'est pas appelé, une
-**source pas chargée** ou un **sol illisible** veut dire que le modèle est le problème, et
-`envoyé oui / salle déjà là` veut dire que le chunk est vu comme construit.
-
-> Le tick du monde s'appelle **`tick`**, pas `onTick`. Un `onTick` n'est jamais appelé — et
-> c'est exactement ce qui faisait que rien ne se générait, sans aucune erreur.
-> `playerCommand` renvoie **`true`** quand la commande a été exécutée.
+Une commande prise en charge renvoie `true` ; une commande inconnue renvoie
+`undefined` et laisse le jeu tranquille.
 
 ---
 
-## 1bis. Ajouter des murs aux salles d'origine — `walls-in-templates.js`
+## 9. Réglages
 
-Outil **séparé**, à usage unique : il entoure d'un mur chacune des salles du rectangle
-`[-17, 0, -4]` → `[-11, 0, 2]`, dans le monde lui-même. Les salles copiées ensuite
-héritent des murs, puisque le générateur ne fait que copier les chunks modèles.
+Tout est dans `src/config.js`. Les plus utiles :
 
-```
-1. colle walls-in-templates.js À LA PLACE du code du monde
-   (pas à la suite : les deux définissent `tick`, le dernier écraserait l'autre)
-2. tape /walls
-3. remets ton code habituel
-```
+| Constante | Valeur | Rôle |
+| --- | --- | --- |
+| `DUNGEON.bandChunkY` | `2` | étage (en chunks) où les salles sont copiées : blocs 64 à 95 |
+| `DUNGEON.viewChunks` | `1` | chunks générés autour du joueur — `1` = **3×3** |
+| `DUNGEON.maxTotalChunks` | `40` | budget d'un niveau, puis la génération s'arrête |
+| `DUNGEON.scanTicks` | `4` | ticks entre deux scans de l'entourage |
+| `DUNGEON.copiesPerTick` | `1` | copies par tick |
+| `DUNGEON.chunkLoadTicks` | `2` | délai mesuré entre la lecture d'un chunk et le moment où il accepte une copie |
+| `DUNGEON.maxBlocksPerCall` | `360` | limite documentée de `setBlockRect` |
+| `DUNGEON.pathMinRooms` / `pathMaxRooms` | `6` / `10` | longueur du chemin |
+| `DUNGEON.portalHalfSize` | `3` | demi-largeur du portail → 6×6 blocs |
+| `DUNGEON.fallMargin` | `10` | fenêtre sous le sol avant de remettre le joueur dedans |
+| `FADE.outMs` / `holdMs` / `inMs` | `1000` / `250` / `1000` | le fondu du changement d'étage |
 
-| Réglage | Effet |
+`ROOM` décrit la salle dans son chunk (bornes, portes, hauteur des murs, matériau) :
+c'est la seule description de la géométrie, partagée par les murs et la caméra.
+
+---
+
+## 10. Tests
+
+`npm test` lance le générateur contre un **faux serveur Bloxd** (`tests/fake-world.mjs`)
+qui reproduit ce qui compte : une copie depuis un chunk non chargé ne fait rien,
+une lecture dans un chunk non envoyé est la demande d'envoi (deux ticks de délai),
+et `setBlockRect` refuse plus de 360 blocs.
+
+| Fichier | Ce qu'il vérifie |
 | --- | --- |
-| `WALL_BLOCK` | bloc des murs — `"Darkstone Bricks"` |
-| `WALL_HEIGHT` | hauteur des murs au-dessus du sol — `4` |
-| `DOOR_WIDTH` | ouverture au milieu de chacune des quatre faces — `4` (0 = salle fermée) |
-| `DOOR_HEIGHT` | hauteur de l'ouverture — `3`, donc un linteau au-dessus |
-| `ROOMS_PER_TICK`, `TICKS_BETWEEN_ROOMS` | rythme : 49 salles en ≈ 5 s |
-
-Le sol est **lu** (premier bloc ni Air ni Bedrock de la colonne centrale), donc les murs se
-posent juste au-dessus du vrai sol et **ne le remplacent jamais**. Une salle par tick au plus,
-huit `setBlockRect` par salle, avec repli sur `setBlock` si `setBlockRect` manque.
-Relancer `/walls` repose exactement les mêmes blocs — l'opération est idempotente.
-`/walls stop` arrête en cours de route.
+| `path.test.mjs` | chemin reproductible, sans retour, portes réciproques, une seule porte à l'entrée |
+| `layout.test.mjs` | portes bouchées / couloirs murés, portail de 6×6, aucun pavé hors du chunk ni au-dessus de 360 blocs |
+| `loader.test.mjs` | seuls les chunks du chemin, l'ordre copie → vérification → murs, le budget, un modèle illisible désactivé |
+| `levels.test.mjs` | arrivée posée au sol, portail → fondu → niveau neuf, double déclenchement refusé, chute rattrapée |
+| `bundle.test.mjs` | le fichier livré se charge dans une VM, `tick` existe, un joueur reçoit une salle, `/chunks` change d'étage |
 
 ---
 
-## 2. Caméra vue du haut
+## 11. Ce que le projet a déjà payé
 
-- **Dans la salle** (local `x 6..25`, `z 9..22` du chunk du joueur) : caméra `fixed` centrée
-  sur la salle. Elle ne bouge pas ; seule la hauteur suit le joueur.
-- **Dans les couloirs** (le reste du chunk) : caméra `follow` native, `offset: [0, 13.5, -1]`.
-  Le client suit le joueur tout seul, aucun tick nécessaire.
-- `CAM_TILT` incline la caméra de 1 bloc : une caméra qui regarde **exactement** à la
-  verticale n'a pas de « haut » défini, et le moteur prend alors le regard du joueur comme
-  référence — l'image tourne. `api.setCameraDirection` n'y change rien : cette fonction
-  tourne le *joueur*, pas la caméra.
+Ces erreurs ont coûté du temps ; elles sont ici pour ne pas les refaire.
 
----
-
-## 3. Origine
-
-Le moteur de génération est la version réduite de
-[Dungeon-Break](https://github.com/Souls-equal/Dungeon-Break) (`src/dungeon/`), ramenée à un
-seul type de chunk.
+| Piège | Réalité |
+| --- | --- |
+| `onTick` | n'est **jamais** appelé, sans erreur. Le callback du monde s'appelle `tick`. |
+| `copyChunk` depuis un chunk non chargé | ne fait rien, sans rien dire. On lit avant de copier. |
+| `getBlock` dans un chunk non envoyé | lève une erreur — sauf qu'il **est** la demande d'envoi. C'est l'outil, pas l'obstacle. |
+| Vérifier une copie dans son propre tick | la salle n'est pas encore là : on vérifie au tick suivant. |
+| Caméra parfaitement verticale | pas de « haut » : l'image tourne. Un bloc d'inclinaison suffit. |
+| `api.setCameraDirection` | tourne le joueur, pas la caméra. |
+| Plus de 360 blocs d'un coup | `setBlockRect` refuse : on découpe. |
+| Compter les chunks occupés par leur nom | faux dès qu'une copie est en vol : on tient l'état en session, et on relit le monde. |

@@ -1,0 +1,16 @@
+{
+  "name": "roomfall",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Roomfall — dungeon de salles par copie de chunks, caméra vue du haut, pour Bloxd.io",
+  "scripts": {
+    "build": "node tools/build-world-code.mjs",
+    "watch": "node tools/build-world-code.mjs --watch",
+    "check": "node tools/build-world-code.mjs --check && node --check src/worldCode.js && node --check world-code/worldCode.js",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
