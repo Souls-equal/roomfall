@@ -47,9 +47,8 @@ const ROOM_MIN_Z = 9;
 const ROOM_MAX_Z = 22;
 
 // --- Le mur ---
-// Nom de bloc Bloxd. « Cobblestone » existe partout ; mets ce que tu veux,
-// par exemple « Stone Bricks » ou « Concrete ».
-const WALL_BLOCK = "Cobblestone";
+// Nom de bloc Bloxd des murs.
+const WALL_BLOCK = "Darkstone Bricks";
 
 // Hauteur des murs au-dessus du sol de la salle, en blocs.
 const WALL_HEIGHT = 4;
