@@ -37,7 +37,7 @@ Un modèle doit respecter deux choses :
 | Règle | Pourquoi |
 | --- | --- |
 | Le chunk source doit être **chargé** | `copyChunk` ne fait rien depuis un chunk non chargé, sans erreur |
-| La colonne du centre (`x 16`, `z 16` en local) doit avoir un **sol** | c'est ce bloc qui est lu pour savoir où le joueur atterrit, et pour reconnaître une salle déjà construite |
+| La colonne du centre (`x 16`, `z 16` en local) doit avoir un **sol** | c'est ce bloc qui est lu pour savoir où le joueur atterrit, et pour y écrire la marque de la salle |
 
 Le sol est **lu**, jamais configuré : le premier bloc qui n'est ni de l'air ni du Bedrock,
 en montant depuis le bas du chunk.
@@ -47,7 +47,7 @@ en montant depuis le bas du chunk.
 | Constante | Rôle |
 | --- | --- |
 | `VIEW_CHUNKS` | chunks générés autour de chaque joueur — `2` = 5×5 = 25 chunks |
-| `DEST_CHUNK_Y` | étage (en chunks) où les salles sont copiées |
+| `DEST_CHUNK_Y` | étage (en chunks) où les salles sont copiées — `2` = blocs 64 à 95 |
 | `SCAN_TICKS` | ticks entre deux scans de l'entourage |
 | `CHUNK_LOAD_TICKS` | délai mesuré entre la lecture d'un chunk et le moment où il accepte une copie |
 | `COPIES_PER_TICK` | copies par tick — jamais plus de 1 : une copie écrit 32 768 blocs |
@@ -67,16 +67,31 @@ en montant depuis le bas du chunk.
    comptée est une salle que le monde montre. Toujours invisible après `CHUNK_LOAD_TICKS`,
    elle est oubliée et le prochain scan la remet en file.
 
-Rien n'est jamais écrit dans un chunk : le générateur ne fait que copier et lire. Une salle
-déjà là (session précédente, ou copie d'il y a un instant) est reconnue par son propre sol,
-donc elle n'est pas recopiée après un redémarrage.
+Le générateur ne fait que **copier et lire des blocs**. La seule écriture est une **marque**
+posée avec `setBlockData` sur le bloc de sol d'une salle confirmée : elle stocke des données
+sur un bloc existant sans le changer, et elle survit au redémarrage. C'est ce qui répond à
+« avons-nous déjà copié ici ? » — comparer le nom du bloc de sol ne marche pas : sur un monde
+plat en herbe, le terrain naturel porte le même nom que le modèle, et tous les chunks
+passaient pour déjà construits (rien n'était jamais copié).
+
+Sans `setBlockData` dans l'API, il reste la mémoire de session : un aller-retour lointain
+recopie la salle, ce qui est visuellement identique.
 
 ### Commandes
 
 | Commande | Effet |
 | --- | --- |
 | `/cam` | active / désactive la vue du haut |
-| `/chunks` | salles posées, file en cours, échecs, modèles désactivés, sol du modèle |
+| `/chunks` | diagnostic complet : ticks écoulés, joueurs vus, API disponibles, source et sol du modèle, état du chunk du joueur |
+
+`/chunks` existe pour une raison précise : une génération silencieuse a deux causes possibles,
+et il les sépare — **`Ticks écoulés : 0`** veut dire que le callback n'est pas appelé, une
+**source pas chargée** ou un **sol illisible** veut dire que le modèle est le problème, et
+`envoyé oui / salle déjà là` veut dire que le chunk est vu comme construit.
+
+> Le tick du monde s'appelle **`tick`**, pas `onTick`. Un `onTick` n'est jamais appelé — et
+> c'est exactement ce qui faisait que rien ne se générait, sans aucune erreur.
+> `playerCommand` renvoie **`true`** quand la commande a été exécutée.
 
 ---
 

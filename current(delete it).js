@@ -190,7 +190,8 @@ const TEMPLATE_CHUNKS = [
 
 // Étage où les salles sont copiées, en chunks. `[x, y, z]` des modèles n'a pas
 // besoin d'être à la même hauteur : seule la colonne du bloc de sol est lue.
-const DEST_CHUNK_Y = 0;
+// 2 = blocs 64 à 95, au-dessus du terrain naturel du monde.
+const DEST_CHUNK_Y = 2;
 
 // --- Réglages de la file ---
 // Chunks générés autour de chaque joueur : 1 = 3×3 = 9 chunks (96 blocs de
@@ -258,14 +259,26 @@ function playerPosition(playerId) {
     }
 }
 
+// Joueurs connus. `api.getPlayerIds` est la source ; `onPlayerJoin` /
+// `onPlayerLeave` prennent le relais quand elle manque, pour que la génération
+// ait toujours quelqu'un autour de qui construire.
+const knownPlayers = new Set();
+
 function playerIds() {
+    const ids = [];
     try {
-        if (typeof api.getPlayerIds !== "function") return [];
-        const ids = api.getPlayerIds();
-        return Array.isArray(ids) ? ids : [];
+        if (typeof api.getPlayerIds === "function") {
+            const list = api.getPlayerIds();
+            if (Array.isArray(list)) for (const id of list) ids.push(id);
+        }
     } catch (_) {
-        return [];
+        // API absente ou en erreur : on se rabat sur les joueurs vus.
     }
+    if (ids.length > 0) {
+        for (const id of ids) knownPlayers.add(id);
+        return ids;
+    }
+    return Array.from(knownPlayers);
 }
 
 function chunkKey(chunkX, chunkZ) {
@@ -354,15 +367,63 @@ function templateFloor(template) {
     return null;
 }
 
+// --- La marque d'une salle copiée ---
+//
+// Le premier jet comparait le bloc de sol de la destination au bloc de sol du
+// modèle. Sur un monde plat en herbe, les deux valent « Grass Block » : TOUS les
+// chunks passaient pour déjà construits, et rien n'était jamais copié.
+//
+// Une salle ne vient que de nous : la seule question est donc « avons-nous déjà
+// copié ici ? ». La réponse est écrite sur place avec `setBlockData`, qui stocke
+// des données SUR un bloc existant sans le changer — c'est la seule écriture du
+// générateur, et elle ne modifie aucun bloc. Elle survit au redémarrage, au
+// relog et à l'éloignement, comme le bloc qui la porte.
+//
+// Sans `setBlockData` dans l'API, il reste la mémoire de session (`planned`) :
+// un aller-retour lointain recopie, ce qui est visuellement identique.
+const MARKER_KEY = "roomfall";
+
+/** La cellule de la marque : le bloc de sol du modèle, au centre du chunk copié. */
+function markerCell(chunkX, chunkZ, floor) {
+    return [
+        chunkX * CHUNK_SIZE + PROBE_LOCAL_X,
+        DEST_CHUNK_Y * CHUNK_SIZE + floor.localY,
+        chunkZ * CHUNK_SIZE + PROBE_LOCAL_Z
+    ];
+}
+
+/** Une salle a-t-elle déjà été copiée dans ce chunk ? */
+function hasMarker(chunkX, chunkZ, floor) {
+    if (typeof api.getBlockData !== "function") return false;
+    const [x, y, z] = markerCell(chunkX, chunkZ, floor);
+    try {
+        const data = api.getBlockData(x, y, z);
+        return Boolean(data && data[MARKER_KEY]);
+    } catch (_) {
+        // Chunk pas envoyé : `getBlockData` jette. Pas de marque lisible n'est
+        // pas une salle absente, mais la prochaine sonde redemandera le chunk.
+        return false;
+    }
+}
+
+/** Écrit la marque d'une salle copiée. Idempotent. */
+function writeMarker(chunkX, chunkZ, floor) {
+    if (typeof api.setBlockData !== "function") return;
+    const [x, y, z] = markerCell(chunkX, chunkZ, floor);
+    try {
+        api.setBlockData(x, y, z, { [MARKER_KEY]: 1 });
+    } catch (_) {
+        // Chunk non envoyé : la marque sera écrite à la confirmation suivante.
+    }
+}
+
 /**
- * Deux questions, une seule lecture : ce chunk est-il envoyé, et contient-il
- * déjà une salle ?
+ * Deux questions, une seule lecture : ce chunk est-il envoyé, et porte-t-il déjà
+ * une salle ?
  *
  * - Pas de réponse au centre → le chunk n'est pas envoyé, et cette lecture EST
  *   la demande d'envoi. Le chunk répondra `CHUNK_LOAD_TICKS` plus tard.
- * - Le bloc de sol du modèle est déjà là, à la bonne hauteur et avec le même
- *   nom → la salle est déjà construite (session précédente, ou copie d'il y a
- *   un instant). Rien à copier.
+ * - Une marque sur son bloc de sol → la salle est déjà là. Rien à copier.
  */
 function probeChunk(chunkX, chunkZ) {
     const x = chunkX * CHUNK_SIZE + PROBE_LOCAL_X;
@@ -376,15 +437,13 @@ function probeChunk(chunkX, chunkZ) {
             break;
         }
     }
-    if (!loaded) return { loaded: false, occupied: false };
+    if (!loaded) return { loaded: false, occupied: false, floor: null };
 
     const template = templateFor(chunkX, chunkZ);
     const floor = template ? templateFloor(template) : null;
-    if (!floor) return { loaded: true, occupied: false };
+    if (!floor) return { loaded: true, occupied: false, floor: null };
 
-    const name = readBlock(x, baseY + floor.localY, z);
-    const occupied = name !== null && name !== "Air" && name === floor.name;
-    return { loaded: true, occupied };
+    return { loaded: true, occupied: hasMarker(chunkX, chunkZ, floor), floor };
 }
 
 // --- État de la génération ---
@@ -405,9 +464,13 @@ const generation = {
     disabled: new Set(),
     // Salles que le MONDE montre construites (et non celles qu'on a demandées).
     placed: 0,
+    // Salles trouvées déjà là à la sonde (marque d'une session précédente).
+    existing: 0,
     failures: 0,
     // Un `copyChunk` absent de l'API : on le dit une fois, puis on s'arrête.
     copyUnavailable: false,
+    // Demande un scan au prochain tick, sans toucher à `tick`.
+    forceScan: false,
 };
 
 const lastFallWarning = new Map();
@@ -488,6 +551,7 @@ function planAround(playerChunkX, playerChunkZ) {
         if (probe.occupied) {
             // Une salle est déjà là : on ne la reconstruit pas.
             generation.planned.set(key, "placed");
+            generation.existing += 1;
             continue;
         }
 
@@ -591,6 +655,22 @@ function placeOne() {
 }
 
 /**
+ * La copie est-elle arrivée ?
+ *
+ * Une seule lecture, au bloc de sol de la destination : il doit porter le même
+ * nom que le bloc de sol du modèle. Avant la copie, ce chunk est vide ou nu ;
+ * après, il porte la salle. `null` (chunk pas envoyé) n'est pas une réponse.
+ */
+function roomLanded(chunkX, chunkZ) {
+    const template = templateFor(chunkX, chunkZ);
+    const floor = template ? templateFloor(template) : null;
+    if (!floor) return false;
+    const [x, y, z] = markerCell(chunkX, chunkZ, floor);
+    const name = readBlock(x, y, z);
+    return name !== null && name === floor.name;
+}
+
+/**
  * Lit les copies qui n'ont pas encore été vues.
  *
  * Une copie est faite dans le tick, mais ce que le monde montre n'est que ce que
@@ -612,10 +692,15 @@ function verifyCopied() {
         const chunkX = Number(key.slice(0, separator));
         const chunkZ = Number(key.slice(separator + 1));
 
-        if (probeChunk(chunkX, chunkZ).occupied) {
+        if (roomLanded(chunkX, chunkZ)) {
             generation.planned.set(key, "placed");
             generation.placed += 1;
             generation.placingSince.delete(key);
+            // La marque n'est écrite qu'une fois la salle vue : elle porte sur un
+            // bloc qui existe vraiment, donc elle ne sera pas effacée par la copie.
+            const template = templateFor(chunkX, chunkZ);
+            const floor = template ? templateFloor(template) : null;
+            if (floor) writeMarker(chunkX, chunkZ, floor);
             continue;
         }
         if (generation.tick - since < CHUNK_LOAD_TICKS) continue;
@@ -674,8 +759,9 @@ function chunkTick() {
     if (generation.copyUnavailable) return;
     if (generation.disabled.size >= templates().length) return;
 
-    // Premier scan au tick 1, puis un toutes les `SCAN_TICKS`.
-    if (generation.tick === 1 || generation.tick % SCAN_TICKS === 0) {
+    // Premier scan au tick 1, un après chaque arrivée, puis un tous les `SCAN_TICKS`.
+    if (generation.forceScan || generation.tick === 1 || generation.tick % SCAN_TICKS === 0) {
+        generation.forceScan = false;
         for (const playerId of playerIds()) {
             const pos = playerPosition(playerId);
             if (!pos) continue;
@@ -688,6 +774,45 @@ function chunkTick() {
     if (FALL_GUARD) guardFalls();
 }
 
+/**
+ * `/chunks` : tout ce qu'il faut pour voir pourquoi rien ne se construit.
+ *
+ * Une génération silencieuse a deux causes possibles — le tick n'est pas appelé,
+ * ou chaque chunk passe pour déjà construit — et ce rapport les sépare.
+ */
+function reportGeneration(playerId) {
+    const say = (text) => api.sendMessage(playerId, text, { color: "aqua" });
+    const has = (name) => (typeof api[name] === "function" ? "oui" : "NON");
+
+    const template = templates()[0];
+    const floor = template ? templateFloor(template) : null;
+    const sourceLoaded = template
+        ? readBlock(template.src[0], template.src[1], template.src[2]) !== null
+        : false;
+
+    say(`Génération : ${generation.placed} salle(s) posée(s), ${generation.existing} déjà là, `
+        + `${generation.queue.length} en file, ${generation.failures} échec(s), `
+        + `${generation.disabled.size} modèle(s) désactivé(s).`);
+
+    say(`Ticks écoulés : ${generation.tick} (0 = la fonction tick n'est pas appelée) | `
+        + `joueurs : ${playerIds().length} | getPlayerIds : ${has("getPlayerIds")} | `
+        + `copyChunk : ${has("copyChunk")} | marque : ${has("setBlockData")} / ${has("getBlockData")}`);
+
+    say(`Modèle ${template ? template.chunk.join(", ") : "absent"} : source `
+        + `${sourceLoaded ? "chargée" : "PAS chargée"}, sol `
+        + `${floor ? `${floor.name} (y local ${floor.localY})` : "illisible"}, `
+        + `copie vers le chunk y ${DEST_CHUNK_Y}.`);
+
+    const pos = playerPosition(playerId);
+    if (!pos) return;
+    const chunkX = Math.floor(pos[0] / CHUNK_SIZE);
+    const chunkZ = Math.floor(pos[2] / CHUNK_SIZE);
+    const probe = probeChunk(chunkX, chunkZ);
+    say(`Ton chunk ${chunkX}, ${chunkZ} (vue ${VIEW_CHUNKS}) : envoyé `
+        + `${probe.loaded ? "oui" : "non"}, salle ${probe.occupied ? "déjà là" : "absente"}, `
+        + `état ${generation.planned.get(chunkKey(chunkX, chunkZ)) || "pas planifié"}.`);
+}
+
 // ===========================================================================
 // ÉVÉNEMENTS
 // ===========================================================================
@@ -697,31 +822,37 @@ onBlockStandStop = (playerId, x, y, z) => {
     updateChunkCamera(playerId, x, y, z);
 };
 
-// Le monde n'a qu'un tick : caméra et génération y passent tous les deux.
-onTick = () => {
-    updateAllCameras();
-    chunkTick();
+// **Le tick du monde s'appelle `tick`**, pas `onTick` : un `onTick` n'est jamais
+// appelé, et c'est ce qui faisait que rien ne se générait, sans aucune erreur.
+// Caméra et génération passent toutes les deux ici.
+tick = () => {
+    try {
+        updateAllCameras();
+    } catch (error) {
+        // Un tick raté ne doit pas arrêter le suivant.
+        if (typeof api.log === "function") api.log(`caméra : ${error && error.message ? error.message : error}`);
+    }
+    try {
+        chunkTick();
+    } catch (error) {
+        if (typeof api.log === "function") api.log(`génération : ${error && error.message ? error.message : error}`);
+    }
 };
 
-onPlayerMove = (playerId, x, y, z) => {
-    updateChunkCamera(playerId, x, y, z);
+// Enregistré pour que `getPlayerIds` absent ne laisse pas la génération sans
+// personne à qui construire des salles.
+onPlayerJoin = (playerId) => {
+    knownPlayers.add(playerId);
+    generation.forceScan = true; // un scan immédiat, sans toucher aux horloges
 };
 
 // Commandes : /cam (vue du haut) et /chunks (état de la génération)
 playerCommand = (playerId, cmd) => {
-    const command = String(cmd || "").trim().toLowerCase();
+    const command = String(cmd || "").trim().replace(/^[/!]/, "").split(/\s+/)[0].toLowerCase();
 
     if (command === "chunks") {
-        const template = templates()[0];
-        const floor = template ? templateFloor(template) : null;
-        api.sendMessage(
-            playerId,
-            `Génération : ${generation.placed} salle(s) posée(s), ${generation.queue.length} en file, `
-            + `${generation.failures} échec(s), ${generation.disabled.size} modèle(s) désactivé(s). `
-            + `Sol du modèle : ${floor ? `${floor.name} (y local ${floor.localY})` : "illisible"}.`,
-            { color: "aqua" }
-        );
-        return false;
+        reportGeneration(playerId);
+        return true; // commande exécutée : le chat ne la traite pas
     }
 
     if (command !== "cam") return;
@@ -753,11 +884,12 @@ playerCommand = (playerId, cmd) => {
         api.sendMessage(playerId, "Top view disabled", { color: "orange" });
     }
 
-    return false;
+    return true; // commande exécutée
 };
 
 // Nettoyage
 onPlayerLeave = (playerId) => {
+    knownPlayers.delete(playerId);
     delete camMode[playerId];
     delete roomChunk[playerId];
     delete playerCamY[playerId];
