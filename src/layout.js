@@ -53,7 +53,7 @@ function rect(x1, y1, z1, x2, y2, z2, block) {
 export function layoutFor({ chunkX, chunkZ, floorLocal, doors = {}, exit = false }) {
   const baseX = chunkX * CHUNK_SIZE;
   const baseZ = chunkZ * CHUNK_SIZE;
-  const { wallBottom, wallTop, doorTop } = roomLevels(floorLocal);
+  const { wallBottom, wallTop } = roomLevels(floorLocal);
   const wall = ROOM.wallBlock;
   const rects = [];
 
@@ -62,11 +62,16 @@ export function layoutFor({ chunkX, chunkZ, floorLocal, doors = {}, exit = false
   const [doorX1, doorX2] = openingX;
   const [doorZ1, doorZ2] = openingZ;
 
-  // --- Les portes fermées : on rebouche le trou de la porte ---
-  if (!doors.n) rects.push(rect(baseX + doorX1, wallBottom, baseZ + ROOM.minZ, baseX + doorX2, doorTop, baseZ + ROOM.minZ, wall));
-  if (!doors.s) rects.push(rect(baseX + doorX1, wallBottom, baseZ + ROOM.maxZ, baseX + doorX2, doorTop, baseZ + ROOM.maxZ, wall));
-  if (!doors.w) rects.push(rect(baseX + ROOM.minX, wallBottom, baseZ + doorZ1, baseX + ROOM.minX, doorTop, baseZ + doorZ2, wall));
-  if (!doors.e) rects.push(rect(baseX + ROOM.maxX, wallBottom, baseZ + doorZ1, baseX + ROOM.maxX, doorTop, baseZ + doorZ2, wall));
+  // --- Les portes fermées : le couloir ENTIER est bouché ---
+  // Pas seulement le trou de la porte : tout le couloir, du passage jusqu'au
+  // bord du chunk, sur toute la hauteur des murs. Boucher la seule porte laisse
+  // un cul-de-sac de neuf blocs de profondeur, où l'on se glisse et où l'on voit
+  // le vide du chunk voisin ; le pavé va donc d'un bout à l'autre du couloir, et
+  // il est plein — la porte comprise.
+  if (!doors.n) rects.push(rect(baseX + doorX1, wallBottom, baseZ, baseX + doorX2, wallTop, baseZ + ROOM.minZ, wall));
+  if (!doors.s) rects.push(rect(baseX + doorX1, wallBottom, baseZ + ROOM.maxZ, baseX + doorX2, wallTop, baseZ + CHUNK_SIZE - 1, wall));
+  if (!doors.w) rects.push(rect(baseX, wallBottom, baseZ + doorZ1, baseX + ROOM.minX, wallTop, baseZ + doorZ2, wall));
+  if (!doors.e) rects.push(rect(baseX + ROOM.maxX, wallBottom, baseZ + doorZ1, baseX + CHUNK_SIZE - 1, wallTop, baseZ + doorZ2, wall));
 
   // --- Les couloirs : deux murs latéraux, de la porte au bord du chunk ---
   // La porte est déjà un trou dans le mur de la salle ; ce sont les côtés du

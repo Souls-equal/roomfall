@@ -98,7 +98,7 @@ sortie existe, il suffit de changer cette coordonnée.
 | --- | --- |
 | Le chunk source doit être **chargé** | `copyChunk` ne copie rien depuis un chunk non chargé, sans erreur ni message |
 | La colonne du centre (`x 16`, `z 16` en local) doit avoir un **sol** | c'est ce bloc qui donne la hauteur d'atterrissage et le niveau des murs |
-| La salle doit tenir dans `x 6..25`, `z 9..22`, avec **quatre portes de 4 blocs de large et 3 de haut**, une au centre de chaque face | c'est là que le générateur rebouche, et c'est la géométrie que connaît la caméra |
+| La salle doit tenir dans `x 6..25`, `z 9..22`, avec **quatre portes de 4 blocs de large et 3 de haut**, une au centre de chaque face | c'est là que le générateur bouche les couloirs, et c'est la géométrie que connaît la caméra |
 
 Le sol est **lu**, jamais configuré : c'est le premier bloc de la colonne centrale
 qui n'est ni de l'air ni du socle (`Bedrock`). Déplacer un modèle, ou changer son
@@ -114,13 +114,17 @@ plus tard.
 
 Une salle modèle a quatre portes. Sur le chemin, une porte mène à la salle
 voisine ; les autres mènent à un chunk vide — donc au vide. Le générateur les
-rebouche, et borde les couloirs :
+bouche, et borde les couloirs :
 
 | Cas | Ce qui est écrit |
 | --- | --- |
-| Porte **fermée** | un pavé de 4×3 blocs dans l'ouverture, à la hauteur des murs |
+| Porte **fermée** | le **couloir entier** est bouché : de la porte (passage compris) jusqu'au bord du chunk, sur toute la hauteur des murs — un seul pavé plein par face |
 | Porte **ouverte** | deux murs latéraux, de la porte jusqu'au bord du chunk, sur 4 blocs de haut |
 | Salle de **sortie** | un carré de 6×6 blocs de `"Purple Portal"` au sol, au centre |
+
+Boucher la seule porte ne suffit pas : il resterait un cul-de-sac de neuf blocs où
+l'on se glisse et d'où l'on voit le vide du chunk voisin. Un couloir fermé est donc
+bouché d'un bout à l'autre, sur toute sa hauteur, passage compris.
 
 Tout est écrit en `"Darkstone Bricks"`, avec `api.setBlockRect(min, max, block)`.
 Cet appel est limité à **360 blocs** : `walls.js` découpe chaque pavé en tranches
@@ -240,7 +244,7 @@ et `setBlockRect` refuse plus de 360 blocs.
 | Fichier | Ce qu'il vérifie |
 | --- | --- |
 | `path.test.mjs` | chemin reproductible, sans retour, portes réciproques, une seule porte à l'entrée |
-| `layout.test.mjs` | portes bouchées / couloirs murés, portail de 6×6, aucun pavé hors du chunk ni au-dessus de 360 blocs |
+| `layout.test.mjs` | couloir fermé bouché de bout en bout (bloc par bloc), couloirs ouverts murés, portail de 6×6, aucun pavé hors du chunk ni au-dessus de 360 blocs |
 | `loader.test.mjs` | seuls les chunks du chemin, l'ordre copie → vérification → murs, le budget, un modèle illisible désactivé |
 | `levels.test.mjs` | arrivée posée au sol, portail → fondu → niveau neuf, double déclenchement refusé, chute rattrapée |
 | `bundle.test.mjs` | le fichier livré se charge dans une VM, `tick` existe, un joueur reçoit une salle, `/chunks` change d'étage |
