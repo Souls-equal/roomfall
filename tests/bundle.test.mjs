@@ -1,10 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import vm from "node:vm";
-
 import { CHUNK_SIZE, DUNGEON, ROOM } from "../src/config.js";
+import { loadWorldCode } from "./build.mjs";
 import { createFakeWorld } from "./fake-world.mjs";
 
 const BAND_Y = DUNGEON.bandChunkY * CHUNK_SIZE;
@@ -29,35 +26,22 @@ function levelInfo(world, bundle) {
   };
 }
 
-function loadWorldCode(world) {
-  const context = vm.createContext({
-    api: world.api,
-    console: { log: () => {}, warn: () => {}, error: () => {} },
-  });
-  const code = readFileSync(new URL("../world-code/worldCode.js", import.meta.url), "utf8");
-  vm.runInContext(code, context, { filename: "worldCode.js" });
-  return {
-    run: (expression) => vm.runInContext(expression, context),
-    context,
-  };
-}
+
 
 test("le bundle se charge et déclare les callbacks Bloxd", () => {
-  execFileSync(process.execPath, ["tools/build-world-code.mjs"], { cwd: new URL("..", import.meta.url) });
   const world = createFakeWorld();
-  const bundle = loadWorldCode(world);
+  const bundle = loadWorldCode("worldCode.js", world);
 
   for (const name of ["tick", "playerCommand", "onPlayerJoin", "onPlayerLeave", "onBlockStandStop"]) {
     assert.equal(bundle.run(`typeof ${name}`), "function", `${name} manquant dans le bundle`);
   }
   // Aucun import ne doit subsister : Bloxd ne résout pas les modules.
-  const code = readFileSync(new URL("../world-code/worldCode.js", import.meta.url), "utf8");
-  assert.equal(/(^|\n)\s*(import|export)\s/.test(code), false, "le fichier livré est un script, pas un module");
+  assert.equal(/(^|\n)\s*(import|export)\s/.test(bundle.code), false, "le fichier livré est un script, pas un module");
 });
 
 test("un joueur qui arrive reçoit une salle bâtie dans le ciel", () => {
   const world = createFakeWorld();
-  const bundle = loadWorldCode(world);
+  const bundle = loadWorldCode("worldCode.js", world);
 
   bundle.run('onPlayerJoin("p1")');
   const spawn = world.player();
@@ -99,7 +83,7 @@ test("un joueur qui arrive reçoit une salle bâtie dans le ciel", () => {
 
 test("le portail de la sortie fait passer au niveau suivant, écran noir", () => {
   const world = createFakeWorld();
-  const bundle = loadWorldCode(world);
+  const bundle = loadWorldCode("worldCode.js", world);
   bundle.run('onPlayerJoin("p1")');
   for (let step = 0; step < 40; step += 1) {
     world.advance(1);

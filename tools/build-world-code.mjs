@@ -1,5 +1,9 @@
 #!/usr/bin/env node
-// Compacte src/ en un seul script Bloxd : world-code/worldCode.js.
+// Compacte src/ en scripts Bloxd, dans world-code/ :
+//
+//   world-code/worldCode.js       le jeu (src/worldCode.js)
+//   world-code/templateBuilder.js l'outil qui construit les salles modèles
+//
 // `npm run build`, `npm run check`, `npm run watch`.
 
 import fs from "node:fs";
@@ -8,46 +12,64 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ENTRY = path.join(ROOT, "src", "worldCode.js");
 const OUT_DIR = path.join(ROOT, "world-code");
-const OUT_FILE = path.join(OUT_DIR, "worldCode.js");
 const CHECK_ONLY = process.argv.includes("--check");
 const WATCH = process.argv.includes("--watch");
 
-// Les callbacks que Bloxd lit sur le script. Perdre une affectation au passage
-// du bundle, c'est perdre le tick ou la commande, sans aucune erreur visible.
-const CALLBACKS = ["tick", "playerCommand", "onPlayerJoin", "onPlayerLeave", "onBlockStandStop"];
+// Chaque livrable est un script autonome : collé seul dans Bloxd, il doit tourner
+// sans l'autre. On vérifie donc, pour chacun, les callbacks qu'il doit déclarer et
+// les appels d'API dont il dépend — un bundle qui perd un callback le perd sans
+// aucune erreur visible, et une API absente ne se voit qu'en jeu.
+const TARGETS = [
+  {
+    name: "worldCode",
+    entry: "src/worldCode.js",
+    file: "world-code/worldCode.js",
+    what: "le jeu",
+    callbacks: ["tick", "playerCommand", "onPlayerJoin", "onPlayerLeave", "onBlockStandStop"],
+    calls: ["copyChunk", "setBlockRect", "cameraTint"],
+  },
+  {
+    name: "templateBuilder",
+    entry: "src/templateBuilder.js",
+    file: "world-code/templateBuilder.js",
+    what: "l'outil de construction des salles modèles",
+    callbacks: ["tick", "playerCommand"],
+    // Autonome veut dire : il ne copie pas de chunk et n'allume pas d'écran.
+    calls: ["setBlockRect"],
+  },
+];
 
-// Les appels dont dépend le jeu : une copie de chunk, l'écriture des murs (en
-// rectangles), et le fondu au noir. Un bundle sans eux n'est pas ce jeu.
-const REQUIRED_CALLS = ["copyChunk", "setBlockRect", "cameraTint"];
+function outFile(target) {
+  return path.join(ROOT, target.file);
+}
 
-function validate(code) {
+function validate(target, code) {
   if (/^\s*(?:import|export)\b/m.test(code)) {
-    throw new Error("Le World Code généré ne doit contenir ni import ni export.");
+    throw new Error(`${target.file} : le World Code généré ne doit contenir ni import ni export.`);
   }
-  for (const callback of CALLBACKS) {
+  for (const callback of target.callbacks) {
     const assignment = new RegExp(`(?:^|[;,{}])\\s*${callback}\\s*=`);
     if (!assignment.test(code)) {
-      throw new Error(`Callback Bloxd perdu au bundling : ${callback}`);
+      throw new Error(`${target.file} : callback Bloxd perdu au bundling : ${callback}`);
     }
   }
-  for (const call of REQUIRED_CALLS) {
+  for (const call of target.calls) {
     if (!code.includes(call)) {
-      throw new Error(`api.${call} n'est appelé nulle part dans le bundle.`);
+      throw new Error(`${target.file} : api.${call} n'est appelé nulle part.`);
     }
   }
-  // Un garde-fou utile : la limite de setBlockRect est de 360 blocs par appel,
-  // et elle est appliquée dans le code, pas ici.
+  // Un garde-fou utile : la limite de setBlockRect est de 360 blocs par appel, et
+  // elle est appliquée dans le code, pas ici.
   if (!code.includes("360")) {
-    throw new Error("La limite de 360 blocs par setBlockRect a disparu du bundle.");
+    throw new Error(`${target.file} : la limite de 360 blocs par setBlockRect a disparu.`);
   }
 }
 
 function options(write) {
   return {
-    entryPoints: [ENTRY],
-    outfile: OUT_FILE,
+    entryPoints: Object.fromEntries(TARGETS.map((target) => [target.name, path.join(ROOT, target.entry)])),
+    outdir: OUT_DIR,
     bundle: true,
     write,
     format: "esm",
@@ -62,18 +84,26 @@ function options(write) {
   };
 }
 
-function getOutput(result) {
-  const output = result.outputFiles?.find((file) => path.resolve(file.path) === OUT_FILE);
-  if (!output) throw new Error("esbuild n'a pas produit world-code/worldCode.js");
-  const code = output.text.trim() + "\n";
-  validate(code);
-  return code;
+/** Les livrables validés, prêts à écrire (ou à comparer). */
+function outputs(result) {
+  const built = [];
+  for (const target of TARGETS) {
+    const file = outFile(target);
+    const output = result.outputFiles?.find((candidate) => path.resolve(candidate.path) === file);
+    if (!output) throw new Error(`esbuild n'a pas produit ${target.file}`);
+    const code = output.text.trim() + "\n";
+    validate(target, code);
+    built.push({ target, file, code });
+  }
+  return built;
 }
 
-function writeOutput(code) {
+function writeOutputs(built) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
-  fs.writeFileSync(OUT_FILE, code, "utf8");
-  console.log(`world-code/worldCode.js généré (${code.length.toLocaleString("en-US")} caractères)`);
+  for (const { target, file, code } of built) {
+    fs.writeFileSync(file, code, "utf8");
+    console.log(`${target.file} généré (${code.length.toLocaleString("en-US")} caractères) — ${target.what}`);
+  }
 }
 
 if (WATCH) {
@@ -87,7 +117,7 @@ if (WATCH) {
           build.onEnd((result) => {
             if (result.errors.length) return;
             try {
-              writeOutput(getOutput(result));
+              writeOutputs(outputs(result));
             } catch (error) {
               console.error(error.message || error);
             }
@@ -97,18 +127,21 @@ if (WATCH) {
     ],
   });
   await context.watch();
-  console.log("Surveillance de src/ ; la sortie est world-code/worldCode.js.");
+  console.log("Surveillance de src/ ; la sortie est world-code/.");
 } else {
   const result = await esbuild.build(options(false));
-  const code = getOutput(result);
+  const built = outputs(result);
   if (CHECK_ONLY) {
-    if (!fs.existsSync(OUT_FILE) || fs.readFileSync(OUT_FILE, "utf8") !== code) {
-      console.error("world-code/worldCode.js est périmé. Lance `npm run build`.");
-      process.exitCode = 1;
-    } else {
-      console.log("world-code/worldCode.js est à jour.");
+    let stale = false;
+    for (const { target, file, code } of built) {
+      if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== code) {
+        console.error(`${target.file} est périmé. Lance \`npm run build\`.`);
+        stale = true;
+      }
     }
+    if (stale) process.exitCode = 1;
+    else console.log("world-code/ est à jour.");
   } else {
-    writeOutput(code);
+    writeOutputs(built);
   }
 }
