@@ -18,19 +18,21 @@ api.copyChunk([srcX, srcY, srcZ], [destX, destY, destZ]);
 Le générateur ne construit aucune géométrie : il copie. Une salle existe ou elle n'existe pas,
 il n'y a aucun état intermédiaire.
 
-### Déclarer un modèle
+### Déclarer les modèles
 
-En haut du fichier, en **coordonnées de chunk** (pas de blocs) :
+En haut du fichier, en **coordonnées de chunk** (pas de blocs). Les salles occupent un
+rectangle de chunks :
 
 ```js
-const TEMPLATE_CHUNKS = [
-    [-17, 0, 2],   // le chunk qui commence au bloc x = -544, z = 64
-];
+const TEMPLATE_X = [-17, -10];   // 8 valeurs
+const TEMPLATE_Y = 0;
+const TEMPLATE_Z = [2, 4];       // 3 valeurs → 24 salles
 ```
 
-Un pas de 1 sur x vaut 32 blocs. Pour ajouter un type de chunk, on ajoute une ligne :
-le modèle d'un chunk est tiré par un hash stable de sa position, donc un chunk reçoit
-toujours le même, et un joueur qui revient retrouve les mêmes salles.
+Un pas de 1 sur x vaut 32 blocs. Chaque chunk reçoit **une salle tirée au hasard parmi
+les 24**, par un hash stable de sa position : la distribution est aléatoire, mais un chunk
+garde toujours la même salle — un joueur qui revient, ou un monde rechargé, retrouve
+exactement les mêmes. Ajouter une coordonnée dans le rectangle suffit à l'ajouter au tirage.
 
 Un modèle doit respecter deux choses :
 
@@ -46,19 +48,20 @@ en montant depuis le bas du chunk.
 
 | Constante | Rôle |
 | --- | --- |
-| `VIEW_CHUNKS` | chunks générés autour de chaque joueur — `2` = 5×5 = 25 chunks |
+| `VIEW_CHUNKS` | chunks générés autour de chaque joueur — `1` = **3×3**, les 8 chunks autour du sien |
+| `MAX_TOTAL_CHUNKS` | nombre maximal de chunks porteurs d'une salle — `40`, puis la génération s'arrête |
 | `DEST_CHUNK_Y` | étage (en chunks) où les salles sont copiées — `2` = blocs 64 à 95 |
 | `SCAN_TICKS` | ticks entre deux scans de l'entourage |
 | `CHUNK_LOAD_TICKS` | délai mesuré entre la lecture d'un chunk et le moment où il accepte une copie |
 | `COPIES_PER_TICK` | copies par tick — jamais plus de 1 : une copie écrit 32 768 blocs |
 | `MAX_PLANNED_PER_SCAN`, `MAX_QUEUED` | bornes pour qu'un scan ne devienne jamais un tick interminable |
 | `TEMPLATE_READ_ATTEMPTS` | lectures avant de désactiver un modèle illisible |
-| `FALL_GUARD`, `FALL_MARGIN` | remise dans la salle d'un joueur tombé dans un chunk pas encore copié |
+| `FALL_GUARD`, `FALL_MARGIN` | remise dans une salle d'un joueur qui tombe hors de la bande de génération |
 
 ### Ce que fait un tick
 
-1. **Scan** (tous les `SCAN_TICKS`) — pour chaque joueur, les chunks de son anneau sont
-   examinés du plus proche au plus loin, `MAX_PLANNED_PER_SCAN` au plus. Chaque candidate
+1. **Scan** (tous les `SCAN_TICKS`) — pour chaque joueur, les 9 chunks de son anneau 3×3
+   sont examinés du plus proche au plus loin, dans la limite du budget de la carte. Chaque candidate
    coûte **une seule lecture** : au centre du chunk, deux questions à la fois —
    *ce chunk est-il envoyé ?* et *contient-il déjà une salle ?*
 2. **Copie** (`COPIES_PER_TICK`) — un chunk dont la destination n'est pas prête retourne en
@@ -66,6 +69,11 @@ en montant depuis le bas du chunk.
 3. **Vérification** — la copie est relue au tick **suivant**, jamais dans le sien : une salle
    comptée est une salle que le monde montre. Toujours invisible après `CHUNK_LOAD_TICKS`,
    elle est oubliée et le prochain scan la remet en file.
+
+Le budget de la carte est **fini** : `MAX_TOTAL_CHUNKS = 40` chunks, au-delà desquels la
+génération s'arrête (le compte est tenu par chunk, y compris les salles trouvées déjà là,
+donc une salle n'est jamais comptée deux fois). Le planificateur réserve ce budget, y
+compris pour les copies en vol : un anneau de 9 ne peut donc pas faire déborder le plafond.
 
 Le générateur ne fait que **copier et lire des blocs**. La seule écriture est une **marque**
 posée avec `setBlockData` sur le bloc de sol d'une salle confirmée : elle stocke des données
@@ -82,7 +90,7 @@ recopie la salle, ce qui est visuellement identique.
 | Commande | Effet |
 | --- | --- |
 | `/cam` | active / désactive la vue du haut |
-| `/chunks` | diagnostic complet : ticks écoulés, joueurs vus, API disponibles, source et sol du modèle, état du chunk du joueur |
+| `/chunks` | diagnostic complet : budget `n / 40` et plafond atteint ou non, ticks écoulés, joueurs vus, API disponibles, nombre de salles, source et sol du modèle, état du chunk du joueur |
 
 `/chunks` existe pour une raison précise : une génération silencieuse a deux causes possibles,
 et il les sépare — **`Ticks écoulés : 0`** veut dire que le callback n'est pas appelé, une

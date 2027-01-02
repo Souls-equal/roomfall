@@ -181,12 +181,28 @@ function updateAllCameras() {
 // Coordonnées de CHUNK, pas de blocs : [-17, 0, 2] est le chunk qui commence au
 // bloc x = -544, z = 64. Un pas de 1 sur x vaut 32 blocs.
 //
-// Un seul type de chunk pour l'instant. Pour en ajouter un, on ajoute une ligne :
-// le tirage ci-dessous (hash stable de la position du chunk) choisira parmi eux,
-// et re-tirer ne cassera rien, un chunk gardant toujours le même modèle.
-const TEMPLATE_CHUNKS = [
-    [-17, 0, 2],
-];
+// Les salles sont construites dans un rectangle de chunks : x de -17 à -10
+// (8 valeurs) × z de 2 à 4 (3 valeurs), à l'étage 0 — 24 salles au total.
+const TEMPLATE_X = [-17, -10];
+const TEMPLATE_Y = 0;
+const TEMPLATE_Z = [2, 4];
+
+/** Tous les chunks du rectangle, dans un ordre stable. */
+function roomTemplateChunks() {
+    const chunks = [];
+    for (let x = TEMPLATE_X[0]; x <= TEMPLATE_X[1]; x += 1) {
+        for (let z = TEMPLATE_Z[0]; z <= TEMPLATE_Z[1]; z += 1) {
+            chunks.push([x, TEMPLATE_Y, z]);
+        }
+    }
+    return chunks;
+}
+
+// Une salle est tirée au hasard parmi elles, par un hash stable de la position
+// du chunk : la distribution est aléatoire, mais un chunk reçoit toujours la
+// même salle. Un joueur qui revient, ou un monde rechargé, retrouve exactement
+// les mêmes — et re-tirer ne dépend d'aucune mémoire.
+const TEMPLATE_CHUNKS = roomTemplateChunks();
 
 // Étage où les salles sont copiées, en chunks. `[x, y, z]` des modèles n'a pas
 // besoin d'être à la même hauteur : seule la colonne du bloc de sol est lue.
@@ -194,10 +210,11 @@ const TEMPLATE_CHUNKS = [
 const DEST_CHUNK_Y = 2;
 
 // --- Réglages de la file ---
-// Chunks générés autour de chaque joueur : 1 = 3×3 = 9 chunks (96 blocs de
-// large), 2 = 5×5 = 25 chunks. Le joueur est au milieu d'un anneau complet, donc
-// le bord de la zone construite n'est jamais dans le champ de la caméra.
-const VIEW_CHUNKS = 2;
+// Chunks générés autour de chaque joueur : 1 = 3×3, soit les 8 chunks autour du
+// sien (96 blocs de large). Le joueur est au milieu d'un anneau complet, donc le
+// bord de la zone construite n'est jamais dans le champ de la caméra.
+// 2 donnerait 5×5 = 25 chunks, ce qui n'est pas utile ici.
+const VIEW_CHUNKS = 1;
 
 // Ticks entre deux scans de l'entourage. Un joueur se déplace d'un bloc par
 // tick au plus : scanner à chaque tick ne trouverait rien de plus.
@@ -216,6 +233,12 @@ const COPIES_PER_TICK = 1;
 // zone vide.
 const MAX_PLANNED_PER_SCAN = 12;
 const MAX_QUEUED = 96;
+
+// Nombre maximal de chunks que le monde peut porter. La carte est limitée et le
+// serveur ne garde qu'une quarantaine de chunks : au-delà, on ne génère plus.
+// Le compte est tenu par chunk (pas par copie), et il inclut les salles trouvées
+// déjà construites, donc une salle comptée ne l'est jamais deux fois.
+const MAX_TOTAL_CHUNKS = 40;
 
 // Lectures d'un modèle avant de le désactiver pour la session. Pas une seule :
 // une lecture est aussi la demande d'envoi du chunk, qui prend deux ticks. Pas
@@ -467,6 +490,11 @@ const generation = {
     // Salles trouvées déjà là à la sonde (marque d'une session précédente).
     existing: 0,
     failures: 0,
+    // Chunks du monde qui portent une salle, une seule fois chacun : c'est le
+    // compte comparé à `MAX_TOTAL_CHUNKS`, donc le budget de la carte.
+    built: new Set(),
+    // Le plafond a-t-il été atteint ? Une fois oui, on ne génère plus.
+    capped: false,
     // Un `copyChunk` absent de l'API : on le dit une fois, puis on s'arrête.
     copyUnavailable: false,
     // Demande un scan au prochain tick, sans toucher à `tick`.
@@ -510,6 +538,15 @@ function forgetFarChunks(playerChunkX, playerChunkZ) {
     }
 }
 
+/** Chunks planifiés ou copiés qui ne sont pas encore confirmés. */
+function inFlight() {
+    let count = 0;
+    for (const state of generation.planned.values()) {
+        if (state === "queued" || state === "placing") count += 1;
+    }
+    return count;
+}
+
 /** Met en file les chunks autour d'un joueur, du plus proche au plus loin. */
 function planAround(playerChunkX, playerChunkZ) {
     forgetFarChunks(playerChunkX, playerChunkZ);
@@ -527,8 +564,14 @@ function planAround(playerChunkX, playerChunkZ) {
     }
     candidates.sort((a, b) => a.distance - b.distance || a.x - b.x || a.z - b.z);
 
+    // Le budget de la carte : ce qui est déjà construit, plus ce qui est déjà en
+    // vol (planifié ou copié mais pas encore confirmé). Sans ça, un anneau de 9
+    // chunks pouvait franchir le plafond de 9.
+    let budget = MAX_TOTAL_CHUNKS - generation.built.size - inFlight();
+
     let planned = 0;
     for (const candidate of candidates) {
+        if (budget <= 0) break;
         if (planned >= MAX_PLANNED_PER_SCAN) break;
         if (generation.queue.length >= MAX_QUEUED) break;
 
@@ -549,15 +592,20 @@ function planAround(playerChunkX, playerChunkZ) {
             continue;
         }
         if (probe.occupied) {
-            // Une salle est déjà là : on ne la reconstruit pas.
+            // Une salle est déjà là : on ne la reconstruit pas, et elle compte
+            // dans le budget de la carte comme n'importe quelle autre.
             generation.planned.set(key, "placed");
-            generation.existing += 1;
+            if (!generation.built.has(key)) {
+                generation.built.add(key);
+                generation.existing += 1;
+            }
             continue;
         }
 
         generation.planned.set(key, "queued");
         generation.queue.push({ chunkX: candidate.x, chunkZ: candidate.z, template });
         planned += 1;
+        budget -= 1;
     }
 }
 
@@ -695,6 +743,7 @@ function verifyCopied() {
         if (roomLanded(chunkX, chunkZ)) {
             generation.planned.set(key, "placed");
             generation.placed += 1;
+            generation.built.add(key);
             generation.placingSince.delete(key);
             // La marque n'est écrite qu'une fois la salle vue : elle porte sur un
             // bloc qui existe vraiment, donc elle ne sera pas effacée par la copie.
@@ -710,44 +759,88 @@ function verifyCopied() {
     }
 }
 
+/** La salle construite la plus proche d'un chunk, ou `null`. */
+function nearestBuiltChunk(chunkX, chunkZ) {
+    let best = null;
+    let bestDistance = Infinity;
+    for (const key of generation.built) {
+        const separator = key.indexOf("|");
+        const x = Number(key.slice(0, separator));
+        const z = Number(key.slice(separator + 1));
+        const distance = (x - chunkX) * (x - chunkX) + (z - chunkZ) * (z - chunkZ);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = { x, z };
+        }
+    }
+    return best;
+}
+
+/** Le centre d'une salle, juste au-dessus de son sol. */
+function roomLanding(chunkX, chunkZ) {
+    const template = templateFor(chunkX, chunkZ);
+    const floor = template ? templateFloor(template) : null;
+    const floorY = DEST_CHUNK_Y * CHUNK_SIZE + (floor ? floor.localY : 0);
+    return [chunkX * CHUNK_SIZE + PROBE_LOCAL_X, floorY + LANDING_ABOVE_FLOOR, chunkZ * CHUNK_SIZE + PROBE_LOCAL_Z];
+}
+
 /**
- * Rattrape un joueur tombé dans un chunk pas encore copié.
+ * Rattrape un joueur qui tombe hors d'une salle.
  *
- * Le sol vient du modèle (lu, pas configuré) : le joueur est remis au centre de
- * la salle de son chunk, juste au-dessus de ce sol. Seulement si ce chunk est
- * déjà `placed` — sinon on le laisserait tomber dans une salle qui n'existe pas.
+ * Deux fenêtres, et **seulement** ces deux-là : le joueur doit être juste sous le
+ * niveau de la salle, jamais simplement « bas ». Sans cette borne, un joueur qui
+ * vit dans le monde normal (bien en dessous de la bande de génération) serait
+ * aspiré dans une salle à chaque tick.
+ *
+ *   - sa salle est construite : il est passé sous son sol → remis au centre ;
+ *   - sa salle ne l'est pas encore (ou plus, plafond atteint) : il tombe dans la
+ *     bande de génération → remis dans la salle construite la plus proche.
  */
 function guardFalls() {
+    const baseY = DEST_CHUNK_Y * CHUNK_SIZE;
+
     for (const playerId of playerIds()) {
         const pos = playerPosition(playerId);
         if (!pos) continue;
 
         const chunkX = Math.floor(pos[0] / CHUNK_SIZE);
         const chunkZ = Math.floor(pos[2] / CHUNK_SIZE);
-        if (generation.planned.get(chunkKey(chunkX, chunkZ)) !== "placed") continue;
+        const key = chunkKey(chunkX, chunkZ);
 
-        const template = templateFor(chunkX, chunkZ);
-        const floor = template ? templateFloor(template) : null;
-        if (!floor) continue;
-
-        const floorY = DEST_CHUNK_Y * CHUNK_SIZE + floor.localY;
-        if (pos[1] >= floorY - FALL_MARGIN) continue;
-
-        try {
-            api.setPosition(playerId, [
-                chunkX * CHUNK_SIZE + PROBE_LOCAL_X,
-                floorY + LANDING_ABOVE_FLOOR,
-                chunkZ * CHUNK_SIZE + PROBE_LOCAL_Z
-            ]);
-            const last = lastFallWarning.get(playerId) || -FALL_WARNING_COOLDOWN;
-            if (generation.tick - last >= FALL_WARNING_COOLDOWN) {
-                lastFallWarning.set(playerId, generation.tick);
-                api.sendMessage(playerId, "Tu es tombé dans une zone pas encore générée.", { color: "orange" });
-            }
-        } catch (_) {
-            // Joueur parti entre la lecture et le téléport : rien à faire.
+        if (generation.planned.get(key) === "placed") {
+            const template = templateFor(chunkX, chunkZ);
+            const floor = template ? templateFloor(template) : null;
+            if (!floor) continue;
+            const floorY = baseY + floor.localY;
+            // Fenêtre : sous le sol de la salle, mais encore dans sa profondeur.
+            if (pos[1] >= floorY - FALL_MARGIN || pos[1] <= floorY - CHUNK_SIZE) continue;
+            try {
+                api.setPosition(playerId, roomLanding(chunkX, chunkZ));
+                warnFall(playerId, "Tu es tombé sous la salle : remis au centre.");
+            } catch (_) {}
+            continue;
         }
+
+        // Chunk sans salle : on n'intervient que si le joueur tombe DANS la bande
+        // de génération, pas dans le monde normal d'en dessous.
+        if (pos[1] >= baseY - FALL_MARGIN || pos[1] <= baseY - CHUNK_SIZE) continue;
+        const target = nearestBuiltChunk(chunkX, chunkZ);
+        if (!target) continue;
+        try {
+            api.setPosition(playerId, roomLanding(target.x, target.z));
+            warnFall(playerId, "Cette zone n'est pas générée : retour dans la dernière salle.");
+        } catch (_) {}
     }
+}
+
+/** Message d'anti-chute, au plus une fois toutes les `FALL_WARNING_COOLDOWN` ticks. */
+function warnFall(playerId, text) {
+    const last = lastFallWarning.get(playerId) || -FALL_WARNING_COOLDOWN;
+    if (generation.tick - last < FALL_WARNING_COOLDOWN) return;
+    lastFallWarning.set(playerId, generation.tick);
+    try {
+        api.sendMessage(playerId, text, { color: "orange" });
+    } catch (_) {}
 }
 
 /** Le tick de la génération : scanner, copier, vérifier. */
@@ -758,6 +851,21 @@ function chunkTick() {
     // tombés : on s'arrête au lieu de tourner à vide.
     if (generation.copyUnavailable) return;
     if (generation.disabled.size >= templates().length) return;
+
+    // Le plafond de la carte : une fois `MAX_TOTAL_CHUNKS` chunks porteurs d'une
+    // salle, on ne planifie plus rien. Ce qui est déjà en vol est laissé se
+    // terminer, sinon une copie faite serait comptée nulle part.
+    if (generation.built.size >= MAX_TOTAL_CHUNKS) {
+        if (!generation.capped) {
+            generation.capped = true;
+            generation.queue.length = 0;
+            if (typeof api.log === "function") {
+                api.log(`plafond atteint : ${generation.built.size} chunks, la génération s'arrête`);
+            }
+        }
+        verifyCopied();
+        return;
+    }
 
     // Premier scan au tick 1, un après chaque arrivée, puis un tous les `SCAN_TICKS`.
     if (generation.forceScan || generation.tick === 1 || generation.tick % SCAN_TICKS === 0) {
@@ -790,7 +898,9 @@ function reportGeneration(playerId) {
         ? readBlock(template.src[0], template.src[1], template.src[2]) !== null
         : false;
 
-    say(`Génération : ${generation.placed} salle(s) posée(s), ${generation.existing} déjà là, `
+    say(`Génération : ${generation.built.size} / ${MAX_TOTAL_CHUNKS} chunks`
+        + `${generation.capped ? " (plafond atteint, arrêtée)" : ""} | `
+        + `${generation.placed} posée(s) cette session, ${generation.existing} déjà là, `
         + `${generation.queue.length} en file, ${generation.failures} échec(s), `
         + `${generation.disabled.size} modèle(s) désactivé(s).`);
 
@@ -798,7 +908,7 @@ function reportGeneration(playerId) {
         + `joueurs : ${playerIds().length} | getPlayerIds : ${has("getPlayerIds")} | `
         + `copyChunk : ${has("copyChunk")} | marque : ${has("setBlockData")} / ${has("getBlockData")}`);
 
-    say(`Modèle ${template ? template.chunk.join(", ") : "absent"} : source `
+    say(`Modèles : ${templates().length} salle(s) disponible(s) | ${template ? template.chunk.join(", ") : "—"} : source `
         + `${sourceLoaded ? "chargée" : "PAS chargée"}, sol `
         + `${floor ? `${floor.name} (y local ${floor.localY})` : "illisible"}, `
         + `copie vers le chunk y ${DEST_CHUNK_Y}.`);
