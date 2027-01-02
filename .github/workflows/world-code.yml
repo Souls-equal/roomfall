@@ -27,7 +27,7 @@ jobs:
       - name: Test the generator against a fake Bloxd server
         run: npm test
 
-      - name: Verify the compact World Code is up to date (pull requests)
+      - name: Verify the compact World Codes are up to date (pull requests)
         if: github.event_name == 'pull_request'
         run: npm run check
 
@@ -38,7 +38,7 @@ jobs:
       - name: Commit the World Code when it changed
         if: github.event_name == 'push'
         run: |
-          git add world-code/worldCode.js
+          git add world-code/
           if git diff --cached --quiet; then
             echo "world-code/ is already up to date"
             exit 0

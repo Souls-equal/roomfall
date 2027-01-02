@@ -91,6 +91,31 @@ export const DUNGEON = {
   baseBlock: "Bedrock",
 };
 
+/**
+ * Les salles modèles, telles que l'outil `world-code/templateBuilder.js` les
+ * construit dans le monde. Le générateur ne s'en sert pas pour dessiner : il les
+ * **lit** (voir `templates.js`). Les deux passent par ce même fichier pour ne
+ * jamais se contredire sur la hauteur du sol ou la largeur des portes.
+ */
+export const TEMPLATE = {
+  // Le sol des modèles. Il doit exister dans Bloxd, et ne pas être de l'air ni
+  // du socle : la sonde du générateur prend le premier bloc qui n'est ni l'un
+  // ni l'autre. C'est le seul réglage à changer pour un autre sol.
+  floorBlock: "Darkstone Bricks",
+  // Hauteur locale du sol, juste au-dessus du socle de Bedrock (0 → 1).
+  floorLocal: 1,
+  // Écritures de 360 blocs au plus par tick : un chantier qui ne bloque pas le
+  // serveur, et qu'on peut interrompre sans laisser de salle à moitié faite.
+  callsPerTick: 4,
+  // Un chunk non envoyé répond deux ticks après la lecture qui le demande.
+  probeTicks: 2,
+  // Essais avant d'abandonner un chunk (49 chunks, un chantier d'environ 13 s).
+  probeAttempts: 30,
+  // L'outil démarre seul au chargement du monde : on le colle, on charge, les
+  // salles se construisent, on le retire.
+  autoStart: true,
+};
+
 export const FADE = {
   // Fondu au noir entre deux niveaux, comme dans no-exit : trois temps, puis
   // l'écran se rallume.

@@ -6,7 +6,9 @@ marcher dessus éteint l'écran au noir et dépose le joueur dans un **étage ne
 à une autre coordonnée du ciel.
 
 Le fichier à coller dans l'éditeur de code du monde est **`world-code/worldCode.js`**.
-Il est généré : on ne l'édite pas à la main.
+Il est généré : on ne l'édite pas à la main. Son voisin
+**`world-code/templateBuilder.js`** est un second World Code, autonome, qui
+construit les salles modèles (voir §4).
 
 ---
 
@@ -17,6 +19,8 @@ src/                    le jeu, un module par sujet
   config.js             tous les nombres, en un seul endroit
   path.js               le chemin de salles (marche sans retour, reproductible)
   templates.js          les 49 salles modèles, et le sol lu dedans
+  templatePlan.js       la géométrie d'une salle modèle (ce que l'outil écrit)
+  templateBuilder.js    l'outil : le second World Code, autonome
   layout.js             la géométrie d'un chunk : portes, murs de couloir, portail
   walls.js              écriture de pavés, découpés sous la limite de 360 blocs
   loader.js             la file de génération : planifier, copier, vérifier, meubler
@@ -24,17 +28,19 @@ src/                    le jeu, un module par sujet
   fade.js               le fondu au noir du changement d'étage
   camera.js             la caméra vue du haut
   util.js               clés de chunk, hash, hasard reproductible, lectures sûres
-  worldCode.js          l'entrée : assemble les modules et déclare les callbacks Bloxd
-tools/build-world-code.mjs   esbuild + vérifications → world-code/worldCode.js
+  worldCode.js          l'entrée du jeu : assemble les modules, déclare les callbacks
+  templateBuilder.js    l'entrée de l'outil : le chantier des salles modèles
+tools/build-world-code.mjs   esbuild + vérifications → les deux fichiers de world-code/
 tests/                  le générateur, joué contre un faux serveur Bloxd
-world-code/worldCode.js le livrable (généré, commité : c'est ce que Bloxd exécute)
+world-code/worldCode.js       le livrable du jeu (généré, commité)
+world-code/templateBuilder.js le livrable de l'outil (généré, commité)
 ```
 
 | Commande | Effet |
 | --- | --- |
 | `npm install` | une fois, pour esbuild |
-| `npm run build` | régénère `world-code/worldCode.js` |
-| `npm run check` | échoue si le livrable n'est pas à jour, ou ne compile pas |
+| `npm run build` | régénère les deux fichiers de `world-code/` |
+| `npm run check` | échoue si un livrable n'est pas à jour, ou ne compile pas |
 | `npm test` | joue les tests (aucun serveur Bloxd n'est nécessaire) |
 | `npm run watch` | régénère à chaque sauvegarde dans `src/` |
 
@@ -110,7 +116,52 @@ plus tard.
 
 ---
 
-## 4. Les murs : fermer ce qui ne mène nulle part
+## 4. Construire les salles modèles
+
+`world-code/` contient **deux World Codes séparés**, chacun autonome :
+
+| Fichier | Rôle | À coller |
+| --- | --- | --- |
+| `world-code/worldCode.js` | le jeu | dans le monde qui joue |
+| `world-code/templateBuilder.js` | construit les 49 salles modèles | seul, dans le monde à meubler |
+
+L'outil est complètement autonome : il ne copie aucun chunk, ne touche ni aux
+joueurs ni à la caméra, et n'a besoin d'aucun autre code. On le colle dans le
+monde, il démarre tout seul au chargement, et il écrit les 49 salles du rectangle
+(`x -17..-11`, `z -4..2`, étage 0) en **une vingtaine de secondes** — le temps
+d'environ 1 100 écritures de 360 blocs, quatre par tick, pour que le serveur
+respire.
+
+Ce qu'il pose dans chaque chunk :
+
+- un **socle** de Bedrock au fond, et un **sol** par-dessus, sur tout le chunk —
+  les couloirs ont donc un plancher jusqu'au bord ;
+- les **quatre murs** de la salle (`ROOM.wallHeight` blocs), troués de leurs
+  quatre portes de 4×3 centrées, une par face ;
+- il **efface l'anneau de murs** avant de le redessiner : relancer l'outil corrige
+  une salle au lieu d'en superposer une deuxième.
+
+Il ne démarre jamais dans un chunk qui n'a pas répondu : la première lecture est
+la demande d'envoi, et l'écriture attend la réponse.
+
+| Commande | Effet |
+| --- | --- |
+| `/templates` | relance le chantier depuis le début |
+| `/templates info` | salles bâties, chantier en cours, nombre d'écritures |
+| `/templates stop` | arrête le chantier |
+
+**Ne colle pas les deux fichiers dans le même monde** : les deux déclarent `tick`,
+et le second écraserait le premier. Le jeu, lui, ne lit que ce que l'outil a
+laissé — mêmes coordonnées, même sol, même géométrie de portes (les deux passent
+par `src/config.js`).
+
+Pour changer le sol, une seule ligne : `TEMPLATE.floorBlock` dans `src/config.js`.
+Le bloc doit exister dans Bloxd, et ne pas être de l'air ni du Bedrock — c'est le
+premier bloc non vide de la colonne centrale que le générateur prend pour le sol.
+
+---
+
+## 5. Les murs : fermer ce qui ne mène nulle part
 
 Une salle modèle a quatre portes. Sur le chemin, une porte mène à la salle
 voisine ; les autres mènent à un chunk vide — donc au vide. Le générateur les
@@ -135,7 +186,7 @@ que ce qui dépend du chemin — il ne redessine jamais une salle.
 
 ---
 
-## 5. La génération
+## 6. La génération
 
 Pour chaque joueur, les **9 chunks de son anneau 3×3** sont examinés, du plus
 proche au plus loin, et seuls ceux qui sont sur le chemin sont retenus. Un chunk
@@ -167,7 +218,7 @@ par scan.
 
 ---
 
-## 6. Le passage à l'étage
+## 7. Le passage à l'étage
 
 1. Le joueur pose les pieds sur le portail (`floorY + 1`, tolérance d'un saut :
    passer au-dessus en vol ne compte pas).
@@ -183,7 +234,7 @@ Un joueur qui passe sous le sol de sa salle est remis dedans ; une chute longue
 
 ---
 
-## 7. La caméra
+## 8. La caméra
 
 `/cam` bascule la vue du haut.
 
@@ -198,7 +249,7 @@ référence et l'image tourne. `api.setCameraDirection` n'aide pas : il tourne l
 
 ---
 
-## 8. Commandes
+## 9. Commandes
 
 | Commande | Effet |
 | --- | --- |
@@ -211,7 +262,7 @@ Une commande prise en charge renvoie `true` ; une commande inconnue renvoie
 
 ---
 
-## 9. Réglages
+## 10. Réglages
 
 Tout est dans `src/config.js`. Les plus utiles :
 
@@ -228,13 +279,15 @@ Tout est dans `src/config.js`. Les plus utiles :
 | `DUNGEON.portalHalfSize` | `3` | demi-largeur du portail → 6×6 blocs |
 | `DUNGEON.fallMargin` | `10` | fenêtre sous le sol avant de remettre le joueur dedans |
 | `FADE.outMs` / `holdMs` / `inMs` | `1000` / `250` / `1000` | le fondu du changement d'étage |
+| `TEMPLATE.floorBlock` | `"Darkstone Bricks"` | le sol des modèles bâtis par l'outil |
+| `TEMPLATE.callsPerTick` | `4` | écritures de l'outil par tick (360 blocs chacune) |
 
 `ROOM` décrit la salle dans son chunk (bornes, portes, hauteur des murs, matériau) :
 c'est la seule description de la géométrie, partagée par les murs et la caméra.
 
 ---
 
-## 10. Tests
+## 11. Tests
 
 `npm test` lance le générateur contre un **faux serveur Bloxd** (`tests/fake-world.mjs`)
 qui reproduit ce qui compte : une copie depuis un chunk non chargé ne fait rien,
@@ -248,10 +301,11 @@ et `setBlockRect` refuse plus de 360 blocs.
 | `loader.test.mjs` | seuls les chunks du chemin, l'ordre copie → vérification → murs, le budget, un modèle illisible désactivé |
 | `levels.test.mjs` | arrivée posée au sol, portail → fondu → niveau neuf, double déclenchement refusé, chute rattrapée |
 | `bundle.test.mjs` | le fichier livré se charge dans une VM, `tick` existe, un joueur reçoit une salle, `/chunks` change d'étage |
+| `templateBuilder.test.mjs` | l'outil bâtit les 49 salles (portes ouvertes, murs pleins, socle et sol sur tout le chunk), se relance, et **le jeu sait lire ce qu'il vient de bâtir** |
 
 ---
 
-## 11. Ce que le projet a déjà payé
+## 12. Ce que le projet a déjà payé
 
 Ces erreurs ont coûté du temps ; elles sont ici pour ne pas les refaire.
 
