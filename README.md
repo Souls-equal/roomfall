@@ -127,7 +127,7 @@ héritent des murs, puisque le générateur ne fait que copier les chunks modèl
 | --- | --- |
 | `WALL_BLOCK` | bloc des murs — `"Darkstone Bricks"` |
 | `WALL_HEIGHT` | hauteur des murs au-dessus du sol — `4` |
-| `DOOR_WIDTH` | ouverture au milieu de chaque côté — `3` (0 = salle fermée) |
+| `DOOR_WIDTH` | ouverture au milieu de chacune des quatre faces — `4` (0 = salle fermée) |
 | `DOOR_HEIGHT` | hauteur de l'ouverture — `3`, donc un linteau au-dessus |
 | `ROOMS_PER_TICK`, `TICKS_BETWEEN_ROOMS` | rythme : 49 salles en ≈ 5 s |
 
