@@ -53,10 +53,25 @@ const WALL_BLOCK = "Darkstone Bricks";
 // Hauteur des murs au-dessus du sol de la salle, en blocs.
 const WALL_HEIGHT = 4;
 
-// Ouverture au milieu de chaque côté. `DOOR_WIDTH = 0` ferme complètement la
-// salle ; `DOOR_HEIGHT` plus petit que `WALL_HEIGHT` laisse un linteau au-dessus.
-const DOOR_WIDTH = 3;
+// Une porte au milieu de chacune des quatre faces, comme dans les salles
+// d'origine : 4 blocs d'ouverture, parfaitement centrés.
+//
+// Les deux côtés de la salle font un nombre PAIR de cellules (x 6..25 = 20,
+// z 9..22 = 14), donc une ouverture de 4 tombe exactement au milieu :
+// x 14..17 et z 14..17. `DOOR_WIDTH = 0` referme complètement la salle ;
+// `DOOR_HEIGHT` plus petit que `WALL_HEIGHT` laisse un linteau au-dessus.
+const DOOR_WIDTH = 4;
 const DOOR_HEIGHT = 3;
+
+/**
+ * Les cellules d'une ouverture centrée : `width` cellules au milieu de
+ * `min..max`, arrondies au plus juste. Avec les bornes de la salle, 4 donne
+ * 14..17 des deux côtés — 8 cellules de mur avant, 8 après.
+ */
+function centredOpening(min, max, width) {
+    const start = min + Math.round((max - min + 1 - width) / 2);
+    return [start, start + width - 1];
+}
 
 // --- Rythme ---
 // Une salle toutes les `TICKS_BETWEEN_ROOMS` ticks : 49 salles ≈ 5 secondes.
@@ -177,16 +192,17 @@ function buildRoom(chunkX, chunkY, chunkZ, floorLocal) {
 
     if (DOOR_WIDTH <= 0) return;
 
-    // Une porte au milieu de chaque côté : on perce le mur, on n'ajoute rien.
+    // Une porte au milieu de chacune des quatre faces : on perce le mur, on
+    // n'ajoute rien. Les deux faces en x partagent les mêmes colonnes, les deux
+    // en z les mêmes rangées.
     const doorTop = Math.min(y1 + DOOR_HEIGHT - 1, y2);
-    const half = Math.floor((DOOR_WIDTH - 1) / 2);
-    const middleX = Math.round((ROOM_MIN_X + ROOM_MAX_X) / 2) + baseX;
-    const middleZ = Math.round((ROOM_MIN_Z + ROOM_MAX_Z) / 2) + baseZ;
+    const [openX1, openX2] = centredOpening(ROOM_MIN_X, ROOM_MAX_X, DOOR_WIDTH);
+    const [openZ1, openZ2] = centredOpening(ROOM_MIN_Z, ROOM_MAX_Z, DOOR_WIDTH);
 
-    fill(middleX - half, y1, z1, middleX - half + DOOR_WIDTH - 1, doorTop, z1, "Air");
-    fill(middleX - half, y1, z2, middleX - half + DOOR_WIDTH - 1, doorTop, z2, "Air");
-    fill(x1, y1, middleZ - half, x1, doorTop, middleZ - half + DOOR_WIDTH - 1, "Air");
-    fill(x2, y1, middleZ - half, x2, doorTop, middleZ - half + DOOR_WIDTH - 1, "Air");
+    fill(baseX + openX1, y1, z1, baseX + openX2, doorTop, z1, "Air"); // nord
+    fill(baseX + openX1, y1, z2, baseX + openX2, doorTop, z2, "Air"); // sud
+    fill(x1, y1, baseZ + openZ1, x1, doorTop, baseZ + openZ2, "Air"); // ouest
+    fill(x2, y1, baseZ + openZ1, x2, doorTop, baseZ + openZ2, "Air"); // est
 }
 
 /** Construit une salle de la file, ou l'abandonne si son sol reste illisible. */
@@ -262,6 +278,6 @@ playerCommand = (playerId, cmd) => {
     walls.running = true;
     walls.lastWork = walls.tick - TICKS_BETWEEN_ROOMS;
     say(`Murs : ${walls.queue.length} salle(s) à traiter, `
-        + `bloc ${WALL_BLOCK}, ${WALL_HEIGHT} de haut, portes de ${DOOR_WIDTH}.`);
+        + `${WALL_BLOCK}, ${WALL_HEIGHT} de haut, portes de ${DOOR_WIDTH} au centre des quatre faces.`);
     return true;
 };
