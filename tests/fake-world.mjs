@@ -153,6 +153,8 @@ export function createFakeWorld({ roomFloors = true } = {}) {
     events,
     templateChunks,
     blockAt: (x, y, z) => getBlock(x, y, z),
+    /** Ce qui est réellement écrit, sans passer par la notion de chunk envoyé. */
+    storedBlock: (x, y, z) => blocks.get(key(x, y, z)) || "Air",
     setPlayer: (position) => {
       player = position.slice();
     },

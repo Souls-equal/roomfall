@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { DUNGEON, ROOM } from "../src/config.js";
 import { centredOpening, layoutFor, onPortal, portalRect, roomLevels } from "../src/layout.js";
 import { splitRect, volume } from "../src/walls.js";
+import { createFakeWorld } from "./fake-world.mjs";
 
 const FLOOR = 1; // sol du modèle de test : local 1
 const CHUNK_X = 10;
@@ -20,14 +21,59 @@ test("une ouverture de 4 est exactement centrée sur les deux faces", () => {
   assert.deepEqual(centredOpening(ROOM.minZ, ROOM.maxZ, 4), [14, 17]);
 });
 
-test("un chunk sans porte rebouche les quatre ouvertures de la salle", () => {
+test("un chunk sans porte bouche les quatre couloirs sur toute leur longueur", () => {
   const rects = rectsOf({});
   assert.equal(rects.length, 4, "un seul pavé par face fermée");
   for (const rect of rects) assert.equal(rect.block, ROOM.wallBlock);
-  // Nord : z local 9, x local 14..17, 3 blocs de haut.
-  const north = rects.find((rect) => rect.min[2] === BASE_Z + ROOM.minZ && rect.max[2] === BASE_Z + ROOM.minZ);
-  assert.deepEqual(north.min, [BASE_X + 14, 2 + 1, BASE_Z + 9].map((value, index) => (index === 1 ? roomLevels(FLOOR).wallBottom : value)));
-  assert.equal(volume(north.min, north.max), 4 * ROOM.doorHeight);
+
+  const { wallBottom, wallTop } = roomLevels(FLOOR);
+  const height = wallTop - wallBottom + 1;
+
+  // Nord : le couloir va du bord du chunk (z local 0) jusqu'au mur de la salle
+  // (z local 9, la porte comprise) — et il est plein, sur toute sa hauteur.
+  const north = rects.find((rect) => rect.max[2] === BASE_Z + ROOM.minZ);
+  assert.ok(north, "le couloir nord est bouché jusqu'au mur de la salle");
+  assert.deepEqual(north.min, [BASE_X + 14, wallBottom, BASE_Z]);
+  assert.deepEqual(north.max, [BASE_X + 17, wallTop, BASE_Z + ROOM.minZ]);
+  assert.equal(volume(north.min, north.max), ROOM.doorWidth * height * (ROOM.minZ + 1));
+
+  // Sud : du mur de la salle au bord du chunk.
+  const south = rects.find((rect) => rect.min[2] === BASE_Z + ROOM.maxZ);
+  assert.deepEqual(south.max, [BASE_X + 17, wallTop, BASE_Z + 31]);
+
+  // Ouest et est : même chose, de part et d'autre de la salle.
+  const west = rects.find((rect) => rect.min[0] === BASE_X);
+  assert.deepEqual([west.min[0], west.max[0]], [BASE_X, BASE_X + ROOM.minX]);
+  const east = rects.find((rect) => rect.max[0] === BASE_X + 31);
+  assert.deepEqual([east.min[0], east.max[0]], [BASE_X + ROOM.maxX, BASE_X + 31]);
+});
+
+test("aucun bloc du couloir fermé n'échappe au pavé", () => {
+  // Le vrai contrôle : on écrit les pavés dans un monde et on parcourt le
+  // couloir bloc par bloc. Un trou dans le bouchon est un trou dans le donjon.
+  const world = createFakeWorld({ roomFloors: false });
+  const rects = rectsOf({});
+  for (const rect of rects) {
+    for (const slice of splitRect(rect.min, rect.max, 360)) world.api.setBlockRect(slice.min, slice.max, rect.block);
+  }
+  const { wallBottom, wallTop } = roomLevels(FLOOR);
+
+  const corridors = [
+    { x: [BASE_X + 14, BASE_X + 17], z: [BASE_Z, BASE_Z + ROOM.minZ] },
+    { x: [BASE_X + 14, BASE_X + 17], z: [BASE_Z + ROOM.maxZ, BASE_Z + 31] },
+    { x: [BASE_X, BASE_X + ROOM.minX], z: [BASE_Z + 14, BASE_Z + 17] },
+    { x: [BASE_X + ROOM.maxX, BASE_X + 31], z: [BASE_Z + 14, BASE_Z + 17] },
+  ];
+
+  for (const corridor of corridors) {
+    for (let x = corridor.x[0]; x <= corridor.x[1]; x += 1) {
+      for (let z = corridor.z[0]; z <= corridor.z[1]; z += 1) {
+        for (let y = wallBottom; y <= wallTop; y += 1) {
+          assert.equal(world.storedBlock(x, y, z), ROOM.wallBlock, `trou en ${x}, ${y}, ${z}`);
+        }
+      }
+    }
+  }
 });
 
 test("une face ouverte construit un couloir muré sur ses deux côtés", () => {

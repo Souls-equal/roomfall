@@ -112,6 +112,19 @@ test("les murs ferment les faces qui ne sont pas sur le chemin", () => {
     if (info.open) assert.notEqual(block, ROOM.wallBlock, `porte ${face} ouverte mais murée`);
     else assert.equal(block, ROOM.wallBlock, `porte ${face} fermée mais pas murée`);
   }
+
+  // Et le couloir est bouché jusqu'au bord du chunk, pas seulement à la porte.
+  const edge = {
+    n: [baseX + 14, wallY, baseZ],
+    s: [baseX + 14, wallY, baseZ + 31],
+    w: [baseX, wallY, baseZ + 14],
+    e: [baseX + 31, wallY, baseZ + 14],
+  };
+  for (const [face, position] of Object.entries(edge)) {
+    const block = world.blockAt(...position);
+    if (faces[face].open) assert.notEqual(block, ROOM.wallBlock, `couloir ${face} ouvert mais bouché au bord`);
+    else assert.equal(block, ROOM.wallBlock, `couloir ${face} fermé mais ouvert au bord du chunk`);
+  }
 });
 
 test("un chunk de sortie reçoit son portail au sol", () => {
